@@ -1,0 +1,15 @@
+{
+  "id": "lennart-5-0",
+  "namn": "Lennart 5.0",
+  "tag": "lennart-5.0",
+  "kalla": "SC117/LFM2.5-2.6B-Uncensored",
+  "revision": "f5d7df0e26409afdfead05f3bc0da5043f2a794e",
+  "bas": "LiquidAI/LFM2.5-2.6B",
+  "ctx": 2048,
+  "badge": "5.0",
+  "hue": 265,
+  "max_tokens": 400,
+  "delar": 2,
+  "beskrivning": "Bygger på LFM2.5-2.6B från Liquid AI i SC117:s ocensurerade version (LFM2.5-2.6B-Uncensored). Resonerar innan den svarar. Konverterad men inte tränad än. Kräver runt 3,5 GB ledigt minne.",
+  "lmod_sha256": "a37ea7c161e92624d4afc3ee387637edf795149fa30221cc3cd2242a81ed448d"
+}

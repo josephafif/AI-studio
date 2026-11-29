@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file
+from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from exportera_mobil import Writer, _b64, _bytes_to_unicode, write_package  # noqa: E402
@@ -31,6 +31,55 @@ Filen {id}.lmod är konverterad från {kalla} av AI Studio (Lennart-projektet):
 vikterna är omsorterade till Lennarts .lmod-format och matriserna avrundade till int8 med en skala per 64 vikter.
 Tokeniseraren är omskriven till Lennarts JSON-format.{tranad}
 """
+
+
+class Vikter:
+    """Läser vikterna en i taget ur safetensors (även uppdelade i flera filer), så att minnet räcker även för
+    stora modeller på små maskiner."""
+
+    def __init__(self, src: Path):
+        idx = src / "model.safetensors.index.json"
+        filer = sorted(set(json.loads(idx.read_text())["weight_map"].values())) if idx.exists() else ["model.safetensors"]
+        self._var = {}
+        for fn in filer:
+            h = safe_open(str(src / fn), "pt")
+            for k in h.keys():
+                self._var[k] = h
+
+    def __getitem__(self, k: str):
+        return self._var[k].get_tensor(k)
+
+    def form(self, k: str) -> list[int]:
+        return list(self._var[k].get_slice(k).get_shape())
+
+    def antal(self) -> int:
+        n = 0
+        for k in self._var:
+            p = 1
+            for x in self.form(k):
+                p *= x
+            n += p
+        return n
+
+
+def dela_paket(paket: Path, delar: int) -> list[Path]:
+    """Delar ett paket i [delar] lika stora bitar: <id>.del<k>av<n>.lennart (appen sätter ihop dem)."""
+    storlek = paket.stat().st_size
+    bit = -(-storlek // delar // 4096) * 4096
+    stam = paket.name[: -len(".lennart")]
+    ut = []
+    with open(paket, "rb") as f:
+        for k in range(1, delar + 1):
+            p = paket.with_name(f"{stam}.del{k}av{delar}.lennart")
+            with open(p, "wb") as o:
+                kvar = min(bit, storlek - (k - 1) * bit)
+                while kvar > 0:
+                    b = f.read(min(kvar, 1 << 24))
+                    o.write(b)
+                    kvar -= len(b)
+            ut.append(p)
+    paket.unlink()
+    return ut
 
 
 def f32bits(x: float) -> int:
@@ -107,16 +156,19 @@ def main() -> int:
     ap.add_argument("--badge", default="LFM", help="texten i modellens ikon (högst 3–4 tecken)")
     ap.add_argument("--inget-paket", action="store_true")
     ap.add_argument("--tanker", action="store_true", help="resonerande modell: <think> … </think> före svaret")
+    ap.add_argument("--bas", default=None, help="grundmodellen som källan i sin tur bygger på (t.ex. LiquidAI/LFM2.5-2.6B)")
+    ap.add_argument("--max-tokens", type=int, default=300)
+    ap.add_argument("--delar", type=int, default=1, help="dela paketet i så många filer (t.ex. för GitHubs gräns på 2 GiB per fil)")
     a = ap.parse_args()
 
     cfg = json.loads((a.src / "config.json").read_text())
     if cfg.get("model_type") != "lfm2":
         raise SystemExit("Inte en LFM2-modell")
-    sd = load_file(str(a.src / "model.safetensors"))
+    sd = Vikter(a.src)
     d, layers, heads, kv = cfg["hidden_size"], cfg["num_hidden_layers"], cfg["num_attention_heads"], cfg["num_key_value_heads"]
     vocab, L = cfg["vocab_size"], cfg["conv_L_cache"]
     typer = cfg["layer_types"]
-    ff = sd["model.layers.0.feed_forward.w1.weight"].shape[0]
+    ff = sd.form("model.layers.0.feed_forward.w1.weight")[0]
     theta = (cfg.get("rope_parameters") or {}).get("rope_theta", cfg.get("rope_theta", 1e6))
     eps = cfg.get("norm_eps", 1e-5)
     mask = sum(1 << i for i, t in enumerate(typer) if t == "full_attention")
@@ -152,18 +204,27 @@ def main() -> int:
     # En vidaretränad modell har en egen notering (ANDRINGAR.txt från moln/lennart4/lfm_trana.py).
     egen = a.src / "ANDRINGAR.txt"
     tranad = ("\n" + egen.read_text(encoding="utf-8").strip()) if egen.exists() else " Inga vikter är tränade eller ändrade i övrigt."
-    andringar = ANDRINGAR.format(id=a.id, kalla=a.kalla, tranad=tranad)
+    kalla = f"{a.kalla} (som bygger på {a.bas})" if a.bas else a.kalla
+    andringar = ANDRINGAR.format(id=a.id, kalla=kalla, tranad=tranad)
     (a.out / "LICENS-LFM.txt").write_text(licens + "\n\n" + andringar, encoding="utf-8")
-    params = sum(t.numel() for t in sd.values())
+    params = sd.antal()
     entry = {
         "id": a.id, "name": a.namn, "description": a.beskrivning, "params": params, "steps": 0, "context": a.ctx, "vocab": vocab,
-        "quant": ["float32", "int8", "int8-g64"][lage], "temperature": 0.3, "max_tokens": 300, "top_k": 40, "hue": a.hue, "badge": a.badge,
+        "quant": ["float32", "int8", "int8-g64"][lage], "temperature": 0.3, "max_tokens": a.max_tokens, "top_k": 40, "hue": a.hue, "badge": a.badge,
         "arkitektur": "lfm2", **({"tanker": True} if a.tanker else {}), "kalla": f"https://huggingface.co/{a.kalla}",
+        **({"bas": f"https://huggingface.co/{a.bas}"} if a.bas else {}),
         "licens": "LFM Open License v1.0", "licens_text": licens, "andringar": andringar,
+        # Appen kontrollerar storleken efter importen (fångar en saknad eller skadad del i ett delat paket).
+        "lmod_storlek": (a.out / f"{a.id}.lmod").stat().st_size,
     }
     (a.out / f"{a.id}.modell.json").write_text(json.dumps(entry, ensure_ascii=False, indent=1), encoding="utf-8")
     if not a.inget_paket:
-        print("paket:", write_package(a.out, entry))
+        paket = write_package(a.out, entry)
+        if a.delar > 1:
+            for p in dela_paket(paket, a.delar):
+                print("del:", p, p.stat().st_size)
+        else:
+            print("paket:", paket)
     print(f"klart: {a.out / (a.id + '.lmod')} ({(a.out / (a.id + '.lmod')).stat().st_size / 1e6:.0f} MB), {params / 1e6:.1f} M parametrar")
     return 0
 

@@ -1,0 +1,72 @@
+# Bygger Lennart 5.0 från originalet på Hugging Face och lägger upp den som release.
+# GitHub tar högst 2 GiB per fil, så paketet delas i två filer som appen sätter ihop vid importen.
+name: Lennart 5.0 som release
+
+on:
+  push:
+    paths: ['lennart5.json', '.github/workflows/lennart5.yml', 'tools/**', 'RELEASE.md']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lennart5-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mer diskutrymme (originalet är 5,4 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Beroenden
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install safetensors numpy
+
+      - name: Hämta originalet (fastlåst version)
+        run: |
+          K=$(jq -r .kalla lennart5.json); R=$(jq -r .revision lennart5.json)
+          mkdir -p hf
+          for f in config.json tokenizer.json LICENSE model.safetensors; do
+            curl -fsSL --retry 5 --retry-delay 15 -o "hf/$f" "https://huggingface.co/$K/resolve/$R/$f"
+          done
+          ls -la hf
+
+      - name: Konvertera till Lennarts format och dela paketet
+        run: |
+          j() { jq -r ".$1" lennart5.json; }
+          python tools/exportera_lfm2.py hf ut \
+            --id "$(j id)" --namn "$(j namn)" --kalla "$(j kalla)" --bas "$(j bas)" \
+            --ctx "$(j ctx)" --badge "$(j badge)" --hue "$(j hue)" --max-tokens "$(j max_tokens)" \
+            --beskrivning "$(j beskrivning)" --tanker --delar "$(j delar)"
+          ls -la ut
+
+      - name: Kontrollera att modelldatan är exakt den som testats
+        run: echo "$(jq -r .lmod_sha256 lennart5.json)  ut/$(jq -r .id lennart5.json).lmod" | sha256sum -c -
+
+      - name: Kontrollsummor
+        run: |
+          cd ut
+          sha256sum *.del*.lennart > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Lägg upp releasen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          T=$(jq -r .tag lennart5.json)
+          gh release delete "$T" --yes --cleanup-tag || true
+          gh release create "$T" ut/*.del*.lennart ut/SHA256SUMS.txt ut/LICENS-LFM.txt \
+            --title "$(jq -r .namn lennart5.json)" --notes-file RELEASE.md --target "$GITHUB_SHA"
