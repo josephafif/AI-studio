@@ -13,6 +13,7 @@ import '../agent/verktyg.dart';
 import '../core/catalog.dart';
 import '../core/chats.dart';
 import '../core/engine.dart';
+import 'samhalle_screen.dart';
 import '../core/prefs.dart';
 import '../core/tokenizer.dart';
 import 'ascii.dart';
@@ -81,6 +82,19 @@ class _ChatScreenState extends State<ChatScreen> {
       _toast('Kunde inte läsa in ${m.name}: $e');
     }
     if (mounted) setState(() => _loading = false);
+  }
+
+  /// Samhället delar motorn med chatten: chatten stannar medan byn är öppen och läser sedan in sin modell igen.
+  Future<void> _oppnaSamhalle() async {
+    if (_busy) {
+      _stop();
+      for (var i = 0; i < 100 && _busy; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+    if (!mounted) return;
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => SamhalleScreen(engine: _engine, catalog: widget.catalog)));
+    if (mounted) await _loadModel(_model);
   }
 
   void _toast(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
@@ -565,6 +579,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     currentId: _chat.id,
                     onOpen: (c) => _openChat(c, fromDrawer: false),
                     onNew: _newChat,
+                    onSamhalle: _oppnaSamhalle,
                   ),
                 ),
                 VerticalDivider(width: 1, thickness: 1, color: c.stroke),
@@ -586,6 +601,10 @@ class _ChatScreenState extends State<ChatScreen> {
           onNew: () {
             Navigator.pop(context);
             _newChat();
+          },
+          onSamhalle: () {
+            Navigator.pop(context);
+            _oppnaSamhalle();
           },
         ),
         body: main,
@@ -1404,6 +1423,7 @@ class _HistoryDrawer extends StatefulWidget {
   final Catalog catalog;
   final void Function(Conversation) onOpen;
   final VoidCallback onNew;
+  final VoidCallback onSamhalle;
   final bool docked; // datorn: fast sidopanel i stället för utdragbar meny
   final String? currentId;
   const _HistoryDrawer({
@@ -1411,6 +1431,7 @@ class _HistoryDrawer extends StatefulWidget {
     required this.catalog,
     required this.onOpen,
     required this.onNew,
+    required this.onSamhalle,
     this.docked = false,
     this.currentId,
   });
@@ -1447,6 +1468,15 @@ class _HistoryDrawerState extends State<_HistoryDrawer> {
               style: TextStyle(color: c.text, fontWeight: FontWeight.w600),
             ),
             onTap: widget.onNew,
+          ),
+          ListTile(
+            leading: Icon(Icons.groups_2_outlined, color: c.text, size: 22),
+            title: Text(
+              'Samhälle',
+              style: TextStyle(color: c.text, fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text('En by där AI-invånare klarar sig själva', style: TextStyle(color: c.muted, fontSize: 12)),
+            onTap: widget.onSamhalle,
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 14, 18, 6),
