@@ -23,6 +23,10 @@ class BpeTokenizer {
   final List<Uint8List> _tokens;
   final bool _escape;
   final Map<String, List<int>> _cache = {};
+
+  /// Ord som finns i vokabulären blir en token direkt (tokeniserare med ignore_merges, t.ex. LFM2.5-2.6B).
+  bool _helaOrd = false;
+  final Map<String, int> _ordId = {};
   late final int padId, userId, assistantId, endId;
 
   /// Samtalsmall: 'lennart' eller 'chatml'.
@@ -30,6 +34,9 @@ class BpeTokenizer {
 
   /// Starttecken före samtalet (ChatML), annars -1.
   int bosId = -1;
+
+  /// Resonerande modell: tecknen för <think> och </think>, annars null.
+  (int, int)? tanke;
   final Set<int> _bannedExtra = {};
 
   /// Tokens som aldrig får skrivas i ett svar.
@@ -59,12 +66,25 @@ class BpeTokenizer {
     tok.endId = s['end'] as int;
     tok.bosId = (s['bos'] as int?) ?? -1;
     tok.chat = (j['chat'] as String?) ?? 'lennart';
+    final t = j['tanke'] as List?;
+    if (t != null && t.length == 2) tok.tanke = (t[0] as int, t[1] as int);
     tok._bannedExtra.addAll(((j['banned'] as List?) ?? const []).cast<int>());
+    if (j['hela_ord'] == true) {
+      tok._helaOrd = true;
+      for (var i = 0; i < tokens.length; i++) {
+        if (tokens[i].isNotEmpty) tok._ordId.putIfAbsent(String.fromCharCodes(tokens[i]), () => i);
+      }
+    }
     return tok;
   }
 
   List<int> _bpe(String word) {
-    var ids = [for (final b in utf8.encode(word)) _byteToId[b]];
+    final bytes = utf8.encode(word);
+    if (_helaOrd) {
+      final hel = _ordId[String.fromCharCodes(bytes)];
+      if (hel != null) return [hel];
+    }
+    var ids = [for (final b in bytes) _byteToId[b]];
     while (ids.length > 1) {
       var bestRank = -1, bestA = 0, bestB = 0;
       for (var i = 0; i < ids.length - 1; i++) {

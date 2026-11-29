@@ -39,7 +39,8 @@ void generera(Motor model, BpeTokenizer tok, Map m, void Function(Map) send, boo
   final maxTokens = m['maxTokens'] as int;
   final temperature = m['temperature'] as double;
   final topK = m['topK'] as int;
-  final drafts = (m['drafts'] as int?) ?? 1;
+  // En resonerande modell skriver ett svar (resonemanget är dess "utkast").
+  final drafts = tok.tanke != null ? 1 : ((m['drafts'] as int?) ?? 1);
   var turns = [for (final t in m['turns'] as List) ChatTurn(t[0] as bool, t[1] as String)];
   // Behåll så mycket av samtalet som ryms och lämna plats för svaret.
   final budget = (ctx - (maxTokens < ctx ~/ 2 ? maxTokens : ctx ~/ 2)).clamp(8, ctx - 1);
@@ -57,8 +58,13 @@ void generera(Motor model, BpeTokenizer tok, Map m, void Function(Map) send, boo
     if (tok.bosId >= 0) prompt[0] = tok.bosId;
   }
   final sw = Stopwatch()..start();
+  // Resonerande modell: svaret inleds med <think>. Utan tänkande (nivån Snabb) blir det ett tomt <think></think>.
+  final tanke = tok.tanke;
+  final tanka = tanke != null && m['tanka'] == true;
+  if (tanke != null) prompt = [...prompt, tanke.$1, if (!tanka) tanke.$2];
   model.reset();
   model.eval(prompt);
+  final resonemang = tanka ? _resonera(model, tok, m, prompt, tanke, send, stoppad) : const <int>[];
   final p0 = model.pos;
   final saved = Float32List.fromList(model.logits);
   final limit = maxTokens.clamp(1, ctx - p0);
@@ -68,11 +74,12 @@ void generera(Motor model, BpeTokenizer tok, Map m, void Function(Map) send, boo
   final rng = math.Random();
   final echo = _EchoStats();
   // Ekodekodning: frågan och tidigare utkast används som förslag (se forskning/ekodekodning/).
-  final sources = <List<int>>[prompt];
+  // Svaret upprepar ofta delar av resonemanget – då blir det bra förslag för ekodekodningen.
+  final sources = <List<int>>[prompt, if (resonemang.isNotEmpty) [...prompt, ...resonemang]];
   var total = 0, written = 0;
   double? chosenScore;
 
-  if (m['plus'] == true) {
+  if (m['plus'] == true && tok.tanke == null) {
     // Djup+: svaret byggs mening för mening. För varje mening skrivs upp till 5 kandidater från samma
     // början; den som bäst stämmer med de andra (konsensus) och som modellen är säker på väljs, och
     // nästa mening fortsätter därifrån. Tre likadana kandidater räcker – då är modellen överens med sig själv.
@@ -218,10 +225,41 @@ void generera(Motor model, BpeTokenizer tok, Map m, void Function(Map) send, boo
   });
 }
 
+/// Resonemanget före svaret: skrivs tills modellen själv skriver </think> eller budgeten tar slut (då stängs det).
+/// Texten skickas som 'tanke'-händelser och modellens tillstånd står sedan precis efter </think>.
+List<int> _resonera(Motor model, BpeTokenizer tok, Map m, List<int> prompt, (int, int) tanke, void Function(Map) send, bool Function() stoppad) {
+  final ctx = model.context;
+  final maxTokens = m['maxTokens'] as int;
+  final budget = ((m['tankeBudget'] as int?) ?? 512).clamp(16, math.max(16, ctx - model.pos - maxTokens - 8)).toInt();
+  final start = DateTime.now();
+  final d = _Draft.write(
+    model,
+    tok,
+    math.Random(),
+    prompt,
+    [prompt],
+    budget,
+    ((m['temperature'] as double) < 0.6 ? 0.6 : m['temperature'] as double), // resonemang mår bra av lite variation
+    m['topK'] as int,
+    {...tok.banned, tok.endId},
+    stoppad,
+    _EchoStats(),
+    stopToken: tanke.$2,
+    onPiece: (p) => send({'type': 'tanke', 'text': p}),
+  );
+  // Stopptecknet lästes inte in när det drogs – det gör vi nu (eller stänger ett resonemang som tog för lång tid).
+  if (model.pos < ctx - 1) model.eval([tanke.$2]);
+  send({'type': 'tankeKlar', 'seconds': DateTime.now().difference(start).inMicroseconds / 1e6, 'tokens': d.tokens.length});
+  return [...d.tokens, tanke.$2];
+}
+
 /// Ett utkast: tokens, text och modellens egen bedömning av det.
 class _Draft {
   final List<int> tokens = [];
   final StringBuffer _text = StringBuffer();
+
+  /// Token som avslutade utkastet (slut- eller stopptecknet), annars null.
+  int? stoppadAv;
   double _lpSum = 0, _endLp = 0;
   bool ended = false, pruned = false;
 
@@ -246,7 +284,7 @@ class _Draft {
     final seen = <int>{};
     var dup = 0;
     for (var i = 0; i + 2 < tokens.length; i++) {
-      if (!seen.add((tokens[i] * 65536 + tokens[i + 1]) * 65536 + tokens[i + 2])) dup++;
+      if (!seen.add((tokens[i] * 131072 + tokens[i + 1]) * 131072 + tokens[i + 2])) dup++;
     }
     return dup / (tokens.length - 2);
   }
@@ -293,6 +331,7 @@ class _Draft {
     double? pruneBelow,
     List<int> prefix = const [],
     bool sentence = false,
+    int? stopToken,
     required void Function(String) onPiece,
   }) {
     final d = _Draft();
@@ -336,8 +375,9 @@ class _Draft {
         final x1 = prop[0];
         if (rng.nextDouble() < dist.prob(x1)) {
           echo.accepted++;
-          if (x1 == tok.endId) {
-            d._end(cur, tok.endId);
+          if (x1 == tok.endId || x1 == stopToken) {
+            if (x1 == tok.endId) d._end(cur, tok.endId);
+            d.stoppadAv = x1;
             break;
           }
           if (emit(x1, cur)) break;
@@ -348,8 +388,9 @@ class _Draft {
             final pj = _Dist.of(row, temperature, topK, recent(), banned);
             if (j < prop.length && rng.nextDouble() < pj.prob(prop[j])) {
               echo.accepted++;
-              if (prop[j] == tok.endId) {
-                d._end(row, tok.endId);
+              if (prop[j] == tok.endId || prop[j] == stopToken) {
+                if (prop[j] == tok.endId) d._end(row, tok.endId);
+                d.stoppadAv = prop[j];
                 break outer;
               }
               if (emit(prop[j], row)) break outer;
@@ -358,8 +399,9 @@ class _Draft {
             // Avslag, eller alla förslag godtagna: dra nästa token ur pj (utan det avvisade förslaget).
             final y = pj.sample(rng, without: j < prop.length ? prop[j] : null);
             model.rewind(p0 + d.tokens.length);
-            if (y == tok.endId) {
-              d._end(row, tok.endId);
+            if (y == tok.endId || y == stopToken) {
+              if (y == tok.endId) d._end(row, tok.endId);
+              d.stoppadAv = y;
               break outer;
             }
             if (emit(y, row) || model.pos >= ctx) break outer;
@@ -373,8 +415,9 @@ class _Draft {
       } else {
         x = dist.sample(rng);
       }
-      if (x == tok.endId) {
-        d._end(cur, tok.endId);
+      if (x == tok.endId || x == stopToken) {
+        if (x == tok.endId) d._end(cur, tok.endId);
+        d.stoppadAv = x;
         break;
       }
       if (emit(x, cur) || model.pos >= ctx) break;
@@ -424,7 +467,7 @@ double _repetition(List<int> t) {
   final seen = <int>{};
   var dup = 0;
   for (var i = 0; i + 2 < t.length; i++) {
-    if (!seen.add((t[i] * 65536 + t[i + 1]) * 65536 + t[i + 2])) dup++;
+    if (!seen.add((t[i] * 131072 + t[i + 1]) * 131072 + t[i + 2])) dup++;
   }
   return dup / (t.length - 2);
 }

@@ -331,8 +331,17 @@ class _ChatScreenState extends State<ChatScreen> {
     _sub = _engine.generate(turns, _settings).listen((e) {
       switch (e) {
         case GenToken(:final text):
-          setState(() => reply.text += text);
+          // Resonerande modeller sätter ibland svaret inom <answer>…</answer>; taggarna visas inte.
+          setState(() => reply.text = (reply.text + text).replaceAll(RegExp(r'</?answer>'), '').trimLeft());
           _scrollDown(jump: true);
+        case GenTanke(:final text):
+          setState(() => reply.tanke = (reply.tanke ?? '') + text);
+          _scrollDown(jump: true);
+        case GenTankeKlar(:final seconds):
+          setState(() {
+            reply.tanke = (reply.tanke ?? '').trim();
+            reply.thoughtSeconds = seconds;
+          });
         case GenDraft(:final index, :final total, :final text, :final segment):
           setState(() {
             while (reply.drafts.length <= index) {
@@ -372,6 +381,7 @@ class _ChatScreenState extends State<ChatScreen> {
             reply.text = reply.text.trim();
             if (reply.text.isEmpty) reply.text = '…';
             if (reply.drafts.isNotEmpty) reply.thoughtSeconds = e.seconds;
+            if (reply.tanke != null) reply.tanke = reply.tanke!.trim();
             reply.uncertain = e.uncertain;
             reply.meta = '${_model.name} · ${effort.label.toLowerCase()} · ${e.tokens} tok · ${e.tokensPerSecond.toStringAsFixed(1)} tok/s';
             _busy = false;
@@ -1058,7 +1068,7 @@ class _Answer extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.c;
     final accent = c.dark ? color : HSLColor.fromColor(color).withLightness(0.36).toColor();
-    final thinking = message.drafts.isNotEmpty || (live && draftTotal > 1 && message.text.isEmpty);
+    final thinking = message.drafts.isNotEmpty || message.tanke != null || (live && draftTotal > 1 && message.text.isEmpty && message.tanke == null);
     final style = TextStyle(color: message.error ? Palette.danger : c.text, fontSize: 16, height: 1.5);
     Widget? body;
     if (message.text.isNotEmpty) {
@@ -1208,12 +1218,19 @@ class _ThinkingBlockState extends State<_ThinkingBlock> {
     final plus = m.drafts.any((d) => d.segment >= 0) || widget.segment >= 0;
     final sentences = m.drafts.where((d) => d.picked).length;
     final secs = (m.thoughtSeconds ?? 0).toStringAsFixed((m.thoughtSeconds ?? 0) < 10 ? 1 : 0);
-    final header = widget.live
+    final resonemang = m.tanke;
+    final header = resonemang != null
+        ? (widget.live && m.text.isEmpty ? 'Resonerar …' : 'Resonerade i $secs s')
+        : widget.live
         ? (plus
               ? 'Tänker · mening ${widget.segment + 1} · utkast ${widget.index + 1} av högst ${widget.total}'
               : 'Tänker · utkast ${widget.index + 1} av ${widget.total}')
         : (plus ? 'Tänkte i $secs s · $n utkast · $sentences meningar' : 'Tänkte i $secs s · $n utkast');
-    final current = n == 0 ? '' : m.drafts[math.min(widget.index, n - 1)].text.replaceAll('\n', ' ');
+    final current = resonemang != null
+        ? resonemang.replaceAll('\n', ' ')
+        : n == 0
+        ? ''
+        : m.drafts[math.min(widget.index, n - 1)].text.replaceAll('\n', ' ');
     final tail = current.length > 140 ? '…${current.substring(current.length - 140)}' : current;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -1273,8 +1290,10 @@ class _ThinkingBlockState extends State<_ThinkingBlock> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (plus) ..._segments(context, m),
-                        if (!plus)
+                        if (resonemang != null)
+                          Text(resonemang.trim().isEmpty ? '…' : resonemang.trim(), style: TextStyle(color: c.muted, fontSize: 13.5, height: 1.45)),
+                        if (resonemang == null && plus) ..._segments(context, m),
+                        if (resonemang == null && !plus)
                           for (var i = 0; i < n; i++)
                             Padding(
                               padding: const EdgeInsets.only(bottom: 10),

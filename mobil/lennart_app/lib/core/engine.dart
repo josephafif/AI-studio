@@ -77,6 +77,19 @@ class GenDraftEnd extends GenEvent {
   GenDraftEnd(this.index, this.score, this.pruned);
 }
 
+/// En bit av resonemanget före svaret (resonerande modeller, t.ex. Lennart 5.0).
+class GenTanke extends GenEvent {
+  final String text;
+  GenTanke(this.text);
+}
+
+/// Resonemanget är klart; svaret kommer nu som [GenToken].
+class GenTankeKlar extends GenEvent {
+  final double seconds;
+  final int tokens;
+  GenTankeKlar(this.seconds, this.tokens);
+}
+
 /// Det utkast som valdes som svar.
 class GenChosen extends GenEvent {
   final int index;
@@ -159,6 +172,10 @@ class LennartEngine {
           out.add(GenDraftEnd(m['i'] as int, (m['score'] as num).toDouble(), m['pruned'] as bool));
         case 'chosen':
           out.add(GenChosen(m['i'] as int, m['text'] as String));
+        case 'tanke':
+          out.add(GenTanke(m['text'] as String));
+        case 'tankeKlar':
+          out.add(GenTankeKlar((m['seconds'] as num).toDouble(), m['tokens'] as int));
         case 'done':
           out.add(
             GenDone(
@@ -188,6 +205,14 @@ class LennartEngine {
       'topK': s.topK,
       'drafts': s.effort.drafts,
       'plus': s.effort.sentenceWise,
+      // Resonerande modeller: Snabb svarar direkt, övriga nivåer resonerar först (längre på Djup och Djup+).
+      'tanka': s.effort != Effort.snabb,
+      'tankeBudget': switch (s.effort) {
+        Effort.snabb => 0,
+        Effort.medel => 256,
+        Effort.djup => 512,
+        Effort.djupPlus => 1024,
+      },
       'stop': _stop.address,
     });
     yield* out.stream;

@@ -41,6 +41,8 @@ Future<void> main(List<String> a) async {
             done = e;
           case GenError(:final message):
             answer.write('FEL: $message');
+          case GenTanke() || GenTankeKlar():
+            break; // resonerande modeller: resonemanget visas inte här
         }
       }
       stdout.writeln('--- ${effort.label}: ${done?.tokens} tokens, ${done?.passes} pass, ${done?.drafts} utkast, ${done?.seconds.toStringAsFixed(1)} s');

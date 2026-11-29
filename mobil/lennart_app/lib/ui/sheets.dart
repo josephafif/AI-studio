@@ -127,13 +127,23 @@ Future<ModelPick?> pickModel(
               onTap: () => Navigator.pop(ctx, PickModel(m)),
             ),
         ];
+        // En resonerande modell (t.ex. Lennart 5.0) tänker i ord före svaret i stället för att skriva utkast.
+        final resonerar = models.where((m) => m.id == currentId).firstOrNull?.json['tanker'] == true;
+        String beskrivning(Effort e) => !resonerar
+            ? e.description
+            : switch (e) {
+                Effort.snabb => 'Svarar direkt, utan att resonera först',
+                Effort.medel => 'Resonerar en stund innan svaret',
+                Effort.djup => 'Resonerar längre innan svaret',
+                Effort.djupPlus => 'Resonerar så länge det behövs (upp till 1 024 tokens)',
+              };
         final effortRows = [
           _section(ctx, 'Tänkande'),
           for (final e in Effort.values)
             _Row(
               leading: _EffortBars(level: e.index, color: c.accent),
               title: e.label,
-              subtitle: e.description,
+              subtitle: beskrivning(e),
               selected: e == current,
               onTap: () {
                 setState(() => current = e);

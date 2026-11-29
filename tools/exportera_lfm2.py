@@ -50,10 +50,12 @@ def mat_grupp(w: Writer, t, gs: int = 64):
     w.f32(scale.reshape(-1))
 
 
-def lfm_tokenizer(tok: dict, vocab_size: int) -> dict:
+def lfm_tokenizer(tok: dict, vocab_size: int, tanker: bool = False) -> dict:
     vocab: dict[str, int] = tok["model"]["vocab"]
-    if tok["model"].get("type") != "BPE" or tok["model"].get("ignore_merges"):
-        raise SystemExit("Tokeniseraren är inte en vanlig BPE – stöds inte")
+    if tok["model"].get("type") != "BPE":
+        raise SystemExit("Tokeniseraren är inte BPE – stöds inte")
+    # ignore_merges (t.ex. LFM2.5-2.6B): ett ord som finns i vokabulären blir en token direkt, utan sammanslagningar.
+    hela_ord = bool(tok["model"].get("ignore_merges"))
     b2u = _bytes_to_unicode()
     u2b = {c: b for b, c in b2u.items()}
     added = {t["content"]: t for t in tok["added_tokens"]}
@@ -70,7 +72,7 @@ def lfm_tokenizer(tok: dict, vocab_size: int) -> dict:
         merges.append([vocab[a], vocab[b], vocab[a + b]])
     sp = {t["content"]: t["id"] for t in tok["added_tokens"]}
     slut = sp["<|im_end|>"]
-    return {
+    ut = {
         "format": "lennart-tok-1",
         "pattern": LFM2_PATTERN,
         "byte_to_id": [vocab[b2u[b]] for b in range(256)],
@@ -78,11 +80,16 @@ def lfm_tokenizer(tok: dict, vocab_size: int) -> dict:
         "tokens": [_b64(t) for t in tokens],
         # ChatML: <|startoftext|><|im_start|>user\n…<|im_end|>\n<|im_start|>assistant\n
         "chat": "chatml",
+        "hela_ord": hela_ord,
         "special": {"pad": sp["<|pad|>"], "bos": sp["<|startoftext|>"], "user": sp["<|im_start|>"],
                     "assistant": sp["<|im_start|>"], "end": slut},
         # Specialtecken som aldrig ska skrivas i ett svar.
         "banned": sorted(t["id"] for t in tok["added_tokens"] if t["special"] and t["id"] != slut),
     }
+    if tanker:
+        # Resonerande modell (t.ex. LFM2.5-2.6B): appen inleder svaret med <think> och visar resonemanget för sig.
+        ut["tanke"] = [sp["<think>"], sp["</think>"]]
+    return ut
 
 
 def main() -> int:
@@ -99,6 +106,7 @@ def main() -> int:
     ap.add_argument("--hue", type=int, default=28)
     ap.add_argument("--badge", default="LFM", help="texten i modellens ikon (högst 3–4 tecken)")
     ap.add_argument("--inget-paket", action="store_true")
+    ap.add_argument("--tanker", action="store_true", help="resonerande modell: <think> … </think> före svaret")
     a = ap.parse_args()
 
     cfg = json.loads((a.src / "config.json").read_text())
@@ -138,7 +146,7 @@ def main() -> int:
     w.f32(g("model.embedding_norm.weight"))
     w.close()
 
-    tok = lfm_tokenizer(json.loads((a.src / "tokenizer.json").read_text()), vocab)
+    tok = lfm_tokenizer(json.loads((a.src / "tokenizer.json").read_text()), vocab, a.tanker)
     (a.out / f"{a.id}.tok.json").write_text(json.dumps(tok), encoding="utf-8")
     licens = (a.src / "LICENSE").read_text(encoding="utf-8")
     # En vidaretränad modell har en egen notering (ANDRINGAR.txt från moln/lennart4/lfm_trana.py).
@@ -150,7 +158,7 @@ def main() -> int:
     entry = {
         "id": a.id, "name": a.namn, "description": a.beskrivning, "params": params, "steps": 0, "context": a.ctx, "vocab": vocab,
         "quant": ["float32", "int8", "int8-g64"][lage], "temperature": 0.3, "max_tokens": 300, "top_k": 40, "hue": a.hue, "badge": a.badge,
-        "arkitektur": "lfm2", "kalla": f"https://huggingface.co/{a.kalla}",
+        "arkitektur": "lfm2", **({"tanker": True} if a.tanker else {}), "kalla": f"https://huggingface.co/{a.kalla}",
         "licens": "LFM Open License v1.0", "licens_text": licens, "andringar": andringar,
     }
     (a.out / f"{a.id}.modell.json").write_text(json.dumps(entry, ensure_ascii=False, indent=1), encoding="utf-8")

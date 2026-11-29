@@ -37,6 +37,9 @@ class Message {
   int? chosen;
   double? thoughtSeconds;
   bool uncertain;
+
+  /// Resonemanget före svaret (resonerande modeller).
+  String? tanke;
   String? kind; // null = vanligt meddelande, 'anrop' = verktygsanrop, 'resultat' = verktygets svar
   bool reveal = false; // skriv fram texten med en animation (inte sparat)
   Message(
@@ -49,6 +52,7 @@ class Message {
     this.thoughtSeconds,
     this.uncertain = false,
     this.kind,
+    this.tanke,
   }) : drafts = drafts ?? [];
   Map<String, dynamic> toJson() => {
     'u': fromUser,
@@ -60,6 +64,7 @@ class Message {
     if (thoughtSeconds != null) 'th': thoughtSeconds,
     if (uncertain) 'o': true,
     if (kind != null) 'k': kind,
+    if (tanke != null) 'r': tanke,
   };
   factory Message.fromJson(Map<String, dynamic> j) => Message(
     j['u'] as bool,
@@ -71,6 +76,7 @@ class Message {
     thoughtSeconds: (j['th'] as num?)?.toDouble(),
     uncertain: j['o'] == true,
     kind: j['k'] as String?,
+    tanke: j['r'] as String?,
   );
 }
 
