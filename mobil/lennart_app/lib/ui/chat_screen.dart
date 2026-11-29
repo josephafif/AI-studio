@@ -464,14 +464,14 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _importModel() async {
-    String? path;
+    List<String>? paths;
     try {
-      path = await Catalog.pickFile();
+      paths = await Catalog.pickFiles();
     } on MissingPluginException {
       _toast('Filväljaren finns bara på telefonen');
       return;
     }
-    if (path == null || !mounted) return;
+    if (paths == null || paths.isEmpty || !mounted) return;
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -493,7 +493,7 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
     );
     try {
-      final m = await widget.catalog.importPackage(path);
+      final m = await widget.catalog.importPackages(paths);
       if (!mounted) return;
       Navigator.pop(context);
       _toast('${m.name} är installerad');
@@ -503,11 +503,13 @@ class _ChatScreenState extends State<ChatScreen> {
       Navigator.pop(context);
       _toast('Kunde inte installera: $e');
     } finally {
-      // Telefonen kopierar filen till cachen – ta bort kopian. På datorn är det användarens egen fil.
+      // Telefonen kopierar filerna till cachen – ta bort kopiorna. På datorn är det användarens egna filer.
       if (!Catalog.isDesktop) {
-        try {
-          await File(path).delete();
-        } catch (_) {}
+        for (final p in paths) {
+          try {
+            await File(p).delete();
+          } catch (_) {}
+        }
       }
     }
   }

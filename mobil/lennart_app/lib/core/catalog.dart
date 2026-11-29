@@ -138,8 +138,11 @@ class Catalog {
   }
 
   /// Installerar ett modellpaket (.lennart) och returnerar modellen.
-  Future<ModelInfo> importPackage(String path) async {
-    final res = await installPackage(path, dir.path);
+  Future<ModelInfo> importPackage(String path) => importPackages([path]);
+
+  /// Installerar ett paket som är ett eller flera filer (alla delar av ett delat paket).
+  Future<ModelInfo> importPackages(List<String> paths) async {
+    final res = await installPackageParts(ordnaDelar(paths), dir.path);
     ModelInfo.fromJson(res.entry, builtin: false); // kontrollera beskrivningen innan den sparas
     final list = await _userManifest.exists() ? jsonDecode(await _userManifest.readAsString()) as List : [];
     list.removeWhere((m) => (m as Map)['id'] == res.entry['id']);
@@ -161,6 +164,32 @@ class Catalog {
       return f?.path;
     }
     return _channel.invokeMethod<String>('pickFile');
+  }
+
+  /// Väljer ett paket, eller alla delar av ett delat paket. På datorn räcker det att välja en del –
+  /// de andra hämtas ur samma mapp.
+  static Future<List<String>?> pickFiles() async {
+    if (isDesktop) {
+      final f = await openFiles(
+        acceptedTypeGroups: const [
+          XTypeGroup(label: 'Lennart-modell', extensions: ['lennart']),
+        ],
+      );
+      if (f.isEmpty) return null;
+      final paths = [for (final x in f) x.path];
+      final m = delMonster.firstMatch(paths.first.split(RegExp(r'[/\\]')).last);
+      if (m == null) return paths;
+      final mapp = File(paths.first).parent;
+      final syskon = [
+        for (final e in mapp.listSync().whereType<File>())
+          if (delMonster.firstMatch(e.path.split(RegExp(r'[/\\]')).last) case final x?
+              when x[1]!.toLowerCase() == m[1]!.toLowerCase() && x[3] == m[3])
+            e.path,
+      ];
+      return {...paths, ...syskon}.toList();
+    }
+    final r = await _channel.invokeMethod<List>('pickFiles');
+    return r?.cast<String>();
   }
 
   Directory _dirFor(ModelInfo m) => m.builtin && bundled != null ? bundled! : dir;

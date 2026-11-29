@@ -2,7 +2,9 @@ package se.aicontrolcenter.lennart_app
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.os.Handler
+import android.provider.OpenableColumns
 import android.os.Looper
 import io.flutter.FlutterInjector
 import io.flutter.embedding.android.FlutterActivity
@@ -20,6 +22,7 @@ class MainActivity : FlutterActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private var pickResult: MethodChannel.Result? = null
     private val pickRequest = 4711
+    private val pickManyRequest = 4712
 
     private fun post(block: () -> Unit) = Handler(Looper.getMainLooper()).post(block)
 
@@ -54,6 +57,17 @@ class MainActivity : FlutterActivity() {
                     }
                     startActivityForResult(intent, pickRequest)
                 }
+                "pickFiles" -> {
+                    // Flera filer på en gång (t.ex. alla delar av ett delat modellpaket). Var och en kopieras
+                    // till appens cache under sitt eget namn, så att appen ser vilken del det är.
+                    pickResult = result
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    startActivityForResult(intent, pickManyRequest)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -62,6 +76,10 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Används för filväljaren")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == pickManyRequest) {
+            pickMany(resultCode, data)
+            return
+        }
         if (requestCode != pickRequest) return
         val result = pickResult ?: return
         pickResult = null
@@ -79,6 +97,45 @@ class MainActivity : FlutterActivity() {
                 post { result.success(dest.path) }
             } catch (e: Exception) {
                 post { result.error("pickFile", e.message, null) }
+            }
+        }
+    }
+
+    private fun displayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) return c.getString(0) ?: "fil"
+        }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "fil"
+    }
+
+    private fun pickMany(resultCode: Int, data: Intent?) {
+        val result = pickResult ?: return
+        pickResult = null
+        val uris = mutableListOf<Uri>()
+        val clip = data?.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri)
+        } else {
+            data?.data?.let { uris.add(it) }
+        }
+        if (resultCode != Activity.RESULT_OK || uris.isEmpty()) {
+            result.success(null)
+            return
+        }
+        worker.execute {
+            try {
+                val dir = File(cacheDir, "import").apply { deleteRecursively(); mkdirs() }
+                val paths = uris.map { uri ->
+                    val name = displayName(uri).replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    val dest = File(dir, name)
+                    contentResolver.openInputStream(uri)!!.use { input ->
+                        dest.outputStream().use { output -> input.copyTo(output, 1 shl 20) }
+                    }
+                    dest.path
+                }
+                post { result.success(paths) }
+            } catch (e: Exception) {
+                post { result.error("pickFiles", e.message, null) }
             }
         }
     }

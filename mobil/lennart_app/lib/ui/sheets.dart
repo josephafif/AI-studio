@@ -154,7 +154,7 @@ Future<ModelPick?> pickModel(
           _Row(
             leading: Icon(Icons.add_rounded, color: c.text),
             title: 'Lägg till modell från fil',
-            subtitle: 'Ett .lennart-paket, t.ex. från Kaggle',
+            subtitle: 'Ett .lennart-paket – eller alla delar av ett delat paket på en gång',
             onTap: () => Navigator.pop(ctx, PickImport()),
           ),
         ];
