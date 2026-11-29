@@ -3,6 +3,8 @@ import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
@@ -196,15 +198,65 @@ class LennartEngine {
   /// Rå generering för samhällssimuleringen: prompten byggs av delar ({'t': text}, {'s': 'bos'|'start'|'slut'}
   /// eller {'ids': [...]}) och modellen fortsätter tills den skriver <|im_end|> eller når [maxTokens].
   /// Det som redan finns i modellens cache och stämmer med början av prompten läses inte om.
-  Future<Map> raw(List<Map<String, Object?>> delar, {int maxTokens = 80, double temperature = 0.3, int topK = 40}) async {
+  /// [minstText]: så många tokens måste vara vanliga ord (inga citattecken, klamrar eller verktygsanrop)
+  /// innan modellen får sluta.
+  /// [val]: svaret måste bli exakt en av de här texterna. Modellen väljer token för token bland de
+  /// fortsättningar som fortfarande leder till något alternativ, efter sina egna sannolikheter.
+  /// [straff] > 1 gör det mindre troligt att modellen upprepar tokens ur [straffText] eller sitt eget svar.
+  Future<Map> raw(List<Map<String, Object?>> delar,
+      {int maxTokens = 80, double temperature = 0.3, int topK = 40, int minstText = 0, double straff = 1, String? straffText,
+      List<String> stopp = const [], List<String>? val, List<Map<String, Object?>>? neutral, String? skona}) async {
     await _ensure();
     _stop.value = 0;
     final nr = ++_rawNr; // svar på ett avbrutet äldre anrop får inte tas för det här
     final reply = _events.stream.firstWhere((m) => (m['type'] == 'raw' || m['type'] == 'rawError') && m['nr'] == nr);
-    _cmd!.send({'cmd': 'raw', 'nr': nr, 'delar': delar, 'maxTokens': maxTokens, 'temperature': temperature, 'topK': topK, 'stop': _stop.address});
+    _cmd!.send({'cmd': 'raw', 'nr': nr, 'delar': delar, 'maxTokens': maxTokens, 'temperature': temperature, 'topK': topK, 'minstText': minstText, 'straff': straff, 'straffText': straffText, 'stopp': stopp, 'val': val, 'neutral': neutral, 'skona': skona, 'stop': _stop.address});
     final m = await reply;
     if (m['type'] == 'rawError') throw StateError(m['message'] as String);
     return m;
+  }
+}
+
+final _slump = math.Random();
+
+/// Styrd generering: väljer token för token bland fortsättningarna som leder till något av [val].
+/// Med [neutral] (logits från en neutral prompt) väljs det första steget efter skillnaden mot dem, så att
+/// modellens allmänna förkärlek för ett visst alternativ inte avgör.
+void valjBland(Motor model, BpeTokenizer tok, List<String> val, double temperatur, List<int> out, List<int> cache,
+    {Float32List? neutral}) {
+  final seq = [for (final v in val) tok.encode(v)];
+  var kvar = [for (var i = 0; i < seq.length; i++) if (seq[i].isNotEmpty) i];
+  for (var steg = 0; kvar.isNotEmpty; steg++) {
+    final barn = <int, List<int>>{};
+    for (final i in kvar) {
+      if (seq[i].length > steg) barn.putIfAbsent(seq[i][steg], () => []).add(i);
+    }
+    if (barn.isEmpty) break;
+    final int t;
+    if (barn.length == 1) {
+      t = barn.keys.first;
+    } else {
+      final l = model.logits;
+      final ids = barn.keys.toList();
+      final temp = temperatur <= 0.05 ? 0.05 : temperatur;
+      double poang(int id) => steg == 0 && neutral != null ? l[id] - neutral[id] : l[id];
+      var hogst = double.negativeInfinity;
+      for (final id in ids) {
+        if (poang(id) > hogst) hogst = poang(id);
+      }
+      final w = [for (final id in ids) math.exp((poang(id) - hogst) / temp)];
+      var r = _slump.nextDouble() * w.fold(0.0, (a, b) => a + b);
+      var k = 0;
+      while (k < ids.length - 1 && (r -= w[k]) > 0) {
+        k++;
+      }
+      t = ids[k];
+    }
+    out.add(t);
+    model.eval([t]);
+    cache.add(t);
+    kvar = barn[t]!;
+    if (kvar.length == 1 && seq[kvar.first].length == steg + 1) break;
   }
 }
 
@@ -239,39 +291,86 @@ Map<String, Object?> koraRa(Motor model, BpeTokenizer tok, Map m, List<int> cach
   if (ids.length + maxTokens > model.context) {
     throw StateError('Prompten (${ids.length} tokens) får inte plats i modellens kontext (${model.context}).');
   }
-  var lcp = 0;
-  final n = cache.length < ids.length ? cache.length : ids.length;
-  while (lcp < n && cache[lcp] == ids[lcp]) {
-    lcp++;
+  var lasta = 0;
+  // Läser in [ids] och återanvänder det som redan finns i cachen.
+  void lasIn(List<int> ids) {
+    var lcp = 0;
+    final n = cache.length < ids.length ? cache.length : ids.length;
+    while (lcp < n && cache[lcp] == ids[lcp]) {
+      lcp++;
+    }
+    if (lcp == ids.length) lcp--; // minst en token måste läsas för att få nya logits
+    if (lcp < model.pos) {
+      model.rewind(lcp);
+    } else if (lcp > model.pos) {
+      lcp = model.pos; // cachen och modellen är osynkade; läs om från modellens position
+    }
+    if (lcp == 0) model.reset();
+    final rest = ids.sublist(lcp);
+    cache
+      ..clear()
+      ..addAll(ids.sublist(0, lcp));
+    model.eval(rest);
+    cache.addAll(rest);
+    lasta += rest.length;
   }
-  if (lcp == ids.length) lcp--; // minst en token måste läsas för att få nya logits
-  if (lcp < model.pos) {
-    model.rewind(lcp);
-  } else if (lcp > model.pos) {
-    lcp = model.pos; // cachen och modellen är osynkade; läs om från modellens position
+
+  // Kalibrering: modellens grundpreferens mellan alternativen mäts med en neutral prompt och dras av.
+  Float32List? neutral;
+  if (m['neutral'] != null && m['val'] != null) {
+    lasIn(delarTillIds(tok, m['neutral'] as List));
+    neutral = Float32List.fromList(model.logits);
   }
-  if (lcp == 0) model.reset();
-  final rest = ids.sublist(lcp);
-  cache
-    ..clear()
-    ..addAll(ids.sublist(0, lcp));
-  model.eval(rest);
-  cache.addAll(rest);
+  lasIn(ids);
   final banned = tok.banned.toList();
+  final minstText = (m['minstText'] as int?) ?? 0;
+  final anrop = minstText > 0 ? tok.idAv('<|tool_call_start|>') : null;
+  // Under de första tokens: inget slut, inget verktygsanrop, inga citattecken eller klamrar – bara ord.
+  final forstText = minstText > 0 ? [...banned, ?anrop, tok.endId, ...tok.idsMed('"“”[')] : banned;
+  final straff = (m['straff'] as num?)?.toDouble() ?? 1;
+  final straffText = m['straffText'] as String?;
+  final stopp = ((m['stopp'] as List?) ?? const []).cast<String>();
+  // Bara innehållsord straffas – att straffa mellanslag och skiljetecken ger hopskrivna ord, och att
+  // straffa namn ([skona]) ger förvrängda namn.
+  final skona = <int>{
+    for (final ord in ((m['skona'] as String?) ?? '').split(' '))
+      if (ord.isNotEmpty) ...[...tok.encode(ord), ...tok.encode(' $ord')],
+  };
+  bool straffbar(int id) => !skona.contains(id) && tok.decode([id]).trim().length >= 3;
+  final straffIds = <int>{
+    if (straff > 1 && straffText != null)
+      for (final id in tok.encode(straffText))
+        if (straffbar(id)) id,
+  };
   final out = <int>[];
-  for (var i = 0; i < maxTokens && !stoppad(); i++) {
+  final val = (m['val'] as List?)?.cast<String>();
+  if (val != null && val.isNotEmpty) {
+    valjBland(model, tok, val, (m['temperature'] as num).toDouble(), out, cache, neutral: neutral);
+  }
+  for (var i = 0; i < (val == null ? maxTokens : 0) && !stoppad(); i++) {
     if (model.pos >= model.context) break;
-    final t = sample((m['temperature'] as num).toDouble(), m['topK'] as int, banned);
+    if (straff > 1) {
+      final l = model.logits;
+      for (final id in {...straffIds, ...out.where(straffbar)}) {
+        final x = l[id];
+        l[id] = x > 0 ? x / straff : x * straff;
+      }
+    }
+    final t = sample((m['temperature'] as num).toDouble(), m['topK'] as int, i < minstText ? forstText : banned);
     if (t == tok.endId) break;
     out.add(t);
     model.eval([t]);
     cache.add(t);
+    if (stopp.isNotEmpty) {
+      final bit = tok.decode(out.length > 4 ? out.sublist(out.length - 4) : out);
+      if (stopp.any(bit.contains)) break;
+    }
   }
   return {
     'type': 'raw',
     'text': tok.decode(out),
     'ids': out,
-    'lasta': rest.length,
+    'lasta': lasta,
     'nya': out.length,
     'sekunder': sw.elapsedMicroseconds / 1e6,
     'stoppad': stoppad(),

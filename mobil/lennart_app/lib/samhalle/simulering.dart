@@ -1,16 +1,14 @@
-// Simuleringen: turordningen, invånarnas tänkande (språkmodellen via en [Hjarna]) och kopplingen till världen.
+// Simuleringen: dagens gång (morgon, mötesrundor, kväll) och invånarnas repliker.
 //
-// En tur: invånaren får den gemensamma systemprompten och sin korta tur-prompt, svarar med verktygsanrop,
-// får resultaten och fortsätter tills en handling har lyckats eller stegtaket nås. Allt som händer avgörs
-// av [Varld]; här skickas bara anropen vidare och resultaten tillbaka.
+// Ett steg är en replik (eller en övergång mellan dagens delar). Inför varje replik får talaren sin egen
+// prompt – vem den är, vad den har och tycker, vad den minns och samtalet hittills – och svarar med ord och
+// ibland en handling. Handlingarna skickas till [Varld], som avgör vad som faktiskt händer.
 import 'dart:async';
-import 'dart:convert';
 
 import 'prompt.dart';
 import 'varld.dart';
 
-/// En del av prompten: text, ett specialtecken eller modellens egna tidigare svar som token-id:n
-/// (så att den ser exakt det den själv skrev, inklusive specialtecknen för verktygsanrop).
+/// En del av prompten: text, ett specialtecken eller färdiga token-id:n.
 sealed class Del {
   Map<String, Object?> get json;
 }
@@ -46,65 +44,69 @@ class HjarnSvar {
 
 /// Språkmodellen som tänker åt invånarna.
 abstract class Hjarna {
-  Future<HjarnSvar> tank(List<Del> prompt, {required int maxTokens, required double temperatur});
+  /// [minstText]: så många tokens måste vara vanliga ord innan svaret får innehålla en handling.
+  /// [upprepa]: text som modellen inte ska härma (de senaste replikerna).
+  /// [stopp]: sluta när svaret innehåller någon av texterna.
+  /// [val]: svaret måste bli exakt en av texterna (modellen väljer bland dem). Med [neutral] väljs första
+  /// steget efter skillnaden mot samma prompt med en neutral replik (kalibrering mot modellens förkärlek).
+  Future<HjarnSvar> tank(List<Del> prompt,
+      {required int maxTokens,
+      required double temperatur,
+      int minstText = 0,
+      String? upprepa,
+      List<String> stopp = const [],
+      List<String>? val,
+      List<Del>? neutral,
+      String? skona});
   void avbryt() {}
 }
 
-enum StegTyp { modell, anrop, resultat, stoppat, paminnelse }
-
-class TurSteg {
-  final StegTyp typ;
-  final String text;
-  const TurSteg(this.typ, this.text);
-}
-
-/// Allt som hände i en invånares tur – det som visas under "Hjärna".
-class Tur {
-  final int timme, vem;
-  final String prompt;
-  final List<TurSteg> steg = [];
+/// En replik sedd inifrån: exakt vad talaren fick se och vad modellen svarade (för vyn Hjärna).
+class Tanke {
+  final int dag, samtal, vem;
+  final String system;
+  final List<(String, String)> meddelanden; // (roll, text)
+  String svar = '';
+  List<Handling> handlingar = const [];
   double sekunder = 0;
   int lastaTokens = 0, nyaTokens = 0;
   bool klar = false;
-  Tur(this.timme, this.vem, this.prompt);
+  Tanke(this.dag, this.samtal, this.vem, this.system, this.meddelanden);
 }
 
 class Installningar {
-  final int antal, fro, maxTokens, maxSteg;
+  final int antal, fro, maxTokens;
   final double temperatur;
   final Sprak sprak;
-  const Installningar({
-    this.antal = 6,
-    this.fro = 1,
-    this.maxTokens = 80,
-    this.maxSteg = 4,
-    this.temperatur = 0.7,
-    this.sprak = Sprak.engelska,
-  });
+  const Installningar({this.antal = 4, this.fro = 1, this.maxTokens = 70, this.temperatur = 0.8, this.sprak = Sprak.engelska});
   Installningar copyWith({int? antal, int? fro, int? maxTokens, double? temperatur, Sprak? sprak}) => Installningar(
     antal: antal ?? this.antal,
     fro: fro ?? this.fro,
     maxTokens: maxTokens ?? this.maxTokens,
-    maxSteg: maxSteg,
     temperatur: temperatur ?? this.temperatur,
     sprak: sprak ?? this.sprak,
   );
 }
+
+enum Fas { morgon, moten, kvall }
 
 class Simulering {
   final Hjarna hjarna;
   Installningar inst;
   late Varld varld;
   final _andringar = StreamController<void>.broadcast();
-  final List<Tur> turer = [];
-  final Map<int, Tur> senasteTur = {};
-  List<int> _ko = [];
+  final List<Tanke> tankar = [];
+  final Map<int, Tanke> senasteTanke = {};
+  Fas fas = Fas.morgon;
+  int runda = 0;
+  List<(int, int)> _ko = [];
+  Samtal? aktivt;
   bool _kor = false, _upptagen = false;
   int _epok = 0;
-  int? tankerNu;
+  int? talarNu;
   String? fel;
   double modellSekunder = 0;
-  int modellTokens = 0;
+  int modellRepliker = 0;
 
   Simulering(this.hjarna, {this.inst = const Installningar()}) {
     varld = Varld.ny(antal: inst.antal, fro: inst.fro, sprak: inst.sprak);
@@ -117,7 +119,23 @@ class Simulering {
     if (!_andringar.isClosed) _andringar.add(null);
   }
 
-  /// Kör tur efter tur tills den pausas eller alla har dött.
+  /// Vad som pågår, i ord.
+  String get lage {
+    final v = varld;
+    if (v.levande.isEmpty) return 'Alla har dött';
+    final s = aktivt;
+    if (s != null && !s.slut) {
+      final vem = talarNu ?? s.talare;
+      return '${v.folk[vem].namn} ${talarNu != null ? 'pratar' : 'ska prata'} med ${v.folk[s.motpart(vem)].namn}';
+    }
+    return switch (fas) {
+      Fas.morgon => 'Morgon',
+      Fas.moten => 'Mötesrunda ${runda + 1}',
+      Fas.kvall => 'Kväll',
+    };
+  }
+
+  /// Kör steg efter steg tills den pausas eller alla har dött.
   Future<void> starta() async {
     if (_kor) return;
     _kor = true;
@@ -128,23 +146,23 @@ class Simulering {
         await Future<void>.delayed(const Duration(milliseconds: 50));
         continue;
       }
-      await _nastaTur();
+      await _nasta();
       if (varld.levande.isEmpty) _kor = false;
       await Future<void>.delayed(Duration.zero); // låt gränssnittet rita
     }
     _meddela();
   }
 
-  /// Pausar efter den tur som pågår.
+  /// Pausar efter den replik som pågår.
   void pausa() {
     _kor = false;
     _meddela();
   }
 
-  /// En enda tur (när simuleringen är pausad).
+  /// Ett enda steg (när simuleringen är pausad).
   Future<void> steg() async {
     if (_kor || _upptagen) return;
-    await _nastaTur();
+    await _nasta();
   }
 
   void aterstall([Installningar? ny]) {
@@ -153,13 +171,16 @@ class Simulering {
     if (_upptagen) hjarna.avbryt();
     inst = ny ?? inst;
     varld = Varld.ny(antal: inst.antal, fro: inst.fro, sprak: inst.sprak);
-    turer.clear();
-    senasteTur.clear();
+    tankar.clear();
+    senasteTanke.clear();
+    fas = Fas.morgon;
+    runda = 0;
     _ko = [];
-    tankerNu = null;
+    aktivt = null;
+    talarNu = null;
     fel = null;
     modellSekunder = 0;
-    modellTokens = 0;
+    modellRepliker = 0;
     _upptagen = false;
     _meddela();
   }
@@ -169,102 +190,136 @@ class Simulering {
     _andringar.close();
   }
 
-  Future<void> _nastaTur() async {
+  Future<void> _nasta() async {
     if (varld.levande.isEmpty) return;
-    if (_ko.isEmpty) _ko = varld.turordning();
-    final id = _ko.removeAt(0);
     final epok = _epok;
-    if (varld.folk[id].levande) {
-      try {
-        await _tur(id, epok);
-      } catch (e) {
-        if (epok != _epok) return;
-        fel = '$e';
-        _kor = false;
-        varld.slutaTur(id);
-        tankerNu = null;
-        _upptagen = false;
-        _meddela();
-        return;
-      }
+    switch (fas) {
+      case Fas.morgon:
+        varld.morgon();
+        fas = Fas.moten;
+        runda = 0;
+        _ko = varld.parning();
+      case Fas.moten:
+        final s = aktivt;
+        if (s != null && !s.slut) {
+          _upptagen = true;
+          try {
+            await _replik(s, epok);
+          } catch (e) {
+            if (epok != _epok) return;
+            fel = '$e';
+            _kor = false;
+          } finally {
+            if (epok == _epok) {
+              talarNu = null;
+              _upptagen = false;
+            }
+          }
+          if (epok != _epok) return;
+        } else {
+          aktivt = null;
+          while (_ko.isNotEmpty && aktivt == null) {
+            final (a, b) = _ko.removeAt(0);
+            if (varld.folk[a].levande && varld.folk[b].levande) aktivt = varld.borjaSamtal(a, b, runda);
+          }
+          if (aktivt == null) {
+            runda++;
+            if (runda < varld.r.moten) {
+              _ko = varld.parning();
+            } else {
+              fas = Fas.kvall;
+            }
+          }
+        }
+      case Fas.kvall:
+        varld.kvall();
+        fas = Fas.morgon;
     }
-    if (epok != _epok) return;
-    if (_ko.isEmpty) varld.nyTimme();
     _meddela();
   }
 
-  Future<void> _tur(int id, int epok) async {
-    _upptagen = true;
-    final p = varld.folk[id];
-    varld.borjaTur(id);
-    tankerNu = id;
-    final user = turPrompt(varld, p);
-    final tur = Tur(varld.timme, id, user);
-    senasteTur[id] = tur;
-    _meddela();
-    final sprak = varld.sprak;
-    final delar = <Del>[
-      SpecialDel('bos'),
-      SpecialDel('start'),
-      TextDel('system\n${systemPrompt(varld.r, sprak)}'),
-      SpecialDel('slut'),
-      TextDel('\n'),
-      SpecialDel('start'),
-      TextDel('user\n$user'),
-      SpecialDel('slut'),
-      TextDel('\n'),
-      SpecialDel('start'),
-      TextDel('assistant\n'),
-    ];
-    void nyTur(String roll, String text) => delar.addAll([
-      SpecialDel('start'),
-      TextDel('$roll\n$text'),
-      SpecialDel('slut'),
-      TextDel('\n'),
-      SpecialDel('start'),
-      TextDel('assistant\n'),
-    ]);
-    var paminnelser = 0;
-    for (var s = 0; s < inst.maxSteg; s++) {
-      final svar = await hjarna.tank(delar, maxTokens: inst.maxTokens, temperatur: inst.temperatur);
-      if (epok != _epok) return;
-      tur.sekunder += svar.sekunder;
-      tur.lastaTokens += svar.lastaTokens;
-      tur.nyaTokens += svar.nyaTokens;
-      modellSekunder += svar.sekunder;
-      modellTokens += svar.nyaTokens;
-      tur.steg.add(TurSteg(StegTyp.modell, svar.text.trim()));
-      delar.addAll([TokenDel(svar.ids), SpecialDel('slut'), TextDel('\n')]);
-      final anrop = tolkaAnrop(svar.text, sprak);
-      if (anrop.isEmpty) {
-        if (paminnelser >= 1) break;
-        paminnelser++;
-        tur.steg.add(TurSteg(StegTyp.paminnelse, paminnelse(sprak)));
-        nyTur('user', paminnelse(sprak));
-        _meddela();
-        continue;
-      }
-      final resultat = <Map<String, Object?>>[];
-      var klar = false;
-      for (final a in anrop) {
-        final r = varld.utfor(id, a.namn, a.arg);
-        tur.steg.add(TurSteg(StegTyp.anrop, a.toString()));
-        tur.steg.add(TurSteg(r.ok ? StegTyp.resultat : StegTyp.stoppat, jsonEncode(r.svar)));
-        resultat.add({'tool': a.namn, 'result': r.svar});
-        if (r.ok && r.handling) {
-          klar = true;
-          break;
-        }
-      }
-      _meddela();
-      if (klar) break;
-      nyTur('tool', jsonEncode(resultat));
+  /// Promptens delar för [vem]s nästa replik i [s].
+  (List<Del>, Tanke) bygg(Samtal s, int vem) {
+    final p = varld.folk[vem];
+    final system = systemPrompt(varld, p, s);
+    final meddelanden = <(String, String)>[];
+    if (s.repliker.isEmpty) meddelanden.add(('user', oppning(varld, p, s)));
+    for (var i = 0; i < s.repliker.length; i++) {
+      final r = s.repliker[i];
+      meddelanden.add(r.vem == vem ? ('assistant', egenReplik(r, varld.sprak)) : ('user', hor(varld, p, s, r, forsta: i == 0)));
     }
-    varld.slutaTur(id);
-    tur.klar = true;
-    turer.add(tur);
-    if (turer.length > 300) turer.removeAt(0);
-    tankerNu = null;
-    _upptagen = false;
+    final delar = <Del>[SpecialDel('bos'), SpecialDel('start'), TextDel('system\n$system'), SpecialDel('slut'), TextDel('\n')];
+    for (final (roll, text) in meddelanden) {
+      delar.addAll([SpecialDel('start'), TextDel('$roll\n$text'), SpecialDel('slut'), TextDel('\n')]);
+    }
+    delar.addAll([SpecialDel('start'), TextDel('assistant\n"')]); // förifyllt citattecken: modellen talar som personen
+    return (delar, Tanke(varld.dag, s.id, vem, system, meddelanden));
+  }
+
+  Future<void> _replik(Samtal s, int epok) async {
+    final vem = s.talare;
+    final p = varld.folk[vem];
+    talarNu = vem;
+    final (delar, tanke) = bygg(s, vem);
+    senasteTanke[vem] = tanke;
+    _meddela();
+    // Varje replik börjar med ord – annars tar den lilla modellen gärna ett verktyg i stället för att prata.
+    final hittills = s.repliker.map((r) => r.text).join(' ');
+    final andraNamn = [for (final x in varld.folk) if (x.id != vem) x.namn];
+    // Steg 1: det personen säger. Minst några ord innan citatet får stängas.
+    final tal = await hjarna.tank(delar,
+        maxTokens: inst.maxTokens,
+        temperatur: inst.temperatur,
+        minstText: 8,
+        upprepa: hittills.isEmpty ? null : hittills,
+        skona: varld.folk.map((x) => x.namn).join(' '),
+        stopp: const ['"', '”']);
+    if (epok != _epok) return;
+    final sagt = rensaReplik(tal.text, p.namn, andraNamn, varld.r.maxRepliklangd);
+    // Steg 2: handlingen efter citatet. Den övervägs när repliken handlar om varor eller byten, eller när
+    // motparten har lagt ett erbjudande – annars är det bara prat. Fortsättningen börjar med "[" och modellen
+    // väljer själv bland handlingar i giltig form (none, byte, gåva, accept/decline). Valet kalibreras mot
+    // samma prompt med en neutral replik, så att det är det personen sa som avgör och inte modellens
+    // allmänna förkärlek för ett visst alternativ.
+    final svarPa = s.oppetFran(s.motpart(vem)) != null;
+    var helt = '$sagt"';
+    var sekunder = tal.sekunder, lasta = tal.lastaTokens, nya = tal.nyaTokens;
+    final muntligt = svarPa ? muntligtSvar(sagt) : null; // ett uttalat "Deal!" eller "No deal." gäller
+    if (muntligt != null) {
+      helt = '$sagt" [$muntligt]';
+    } else if (svarPa || handlarOmVaror(sagt)) {
+      final fortsattning = '$sagt" [';
+      final handling = await hjarna.tank([...delar, TextDel(fortsattning)],
+          maxTokens: 16,
+          temperatur: inst.temperatur,
+          val: handlingsVal(varld, s, vem),
+          neutral: [...delar, TextDel('..." [')]);
+      if (epok != _epok) return;
+      helt = '$fortsattning${handling.text.split(']').first}]';
+      sekunder += handling.sekunder;
+      lasta += handling.lastaTokens;
+      nya += handling.nyaTokens;
+    }
+    final anrop = tolkaHandlingar(helt, varld.sprak);
+    tanke
+      ..svar = helt
+      ..sekunder = sekunder
+      ..lastaTokens = lasta
+      ..nyaTokens = nya;
+    modellSekunder += sekunder;
+    modellRepliker++;
+    final h = <Handling>[];
+    for (final a in anrop.take(2)) {
+      final r = varld.utfor(s, vem, a.namn, a.arg);
+      h.add(Handling(a.namn, a.arg, r.ok, r.svar, r.logg));
+    }
+    final text = sagt;
+    tanke
+      ..handlingar = h
+      ..klar = true;
+    varld.replik(s, vem, text, h);
+    if (text.isEmpty && h.isEmpty) varld.avslutaSamtal(s, 'tystnad');
+    tankar.add(tanke);
+    if (tankar.length > 200) tankar.removeAt(0);
   }
 }

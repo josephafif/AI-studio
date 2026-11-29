@@ -7,8 +7,25 @@ class MotorHjarna extends Hjarna {
   MotorHjarna(this.motor);
 
   @override
-  Future<HjarnSvar> tank(List<Del> prompt, {required int maxTokens, required double temperatur}) async {
-    final m = await motor.raw([for (final d in prompt) d.json], maxTokens: maxTokens, temperature: temperatur);
+  Future<HjarnSvar> tank(List<Del> prompt,
+      {required int maxTokens,
+      required double temperatur,
+      int minstText = 0,
+      String? upprepa,
+      List<String> stopp = const [],
+      List<String>? val,
+      List<Del>? neutral,
+      String? skona}) async {
+    final m = await motor.raw([for (final d in prompt) d.json],
+        maxTokens: maxTokens,
+        temperature: temperatur,
+        minstText: minstText,
+        straff: upprepa == null ? 1 : 1.3,
+        straffText: upprepa,
+        stopp: stopp,
+        val: val,
+        neutral: neutral == null ? null : [for (final d in neutral) d.json],
+        skona: skona);
     return HjarnSvar(
       m['text'] as String,
       (m['ids'] as List).cast<int>(),

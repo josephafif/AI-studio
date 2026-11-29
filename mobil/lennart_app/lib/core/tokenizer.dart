@@ -138,6 +138,49 @@ class BpeTokenizer {
     return out;
   }
 
+  final Map<String, int?> _idCache = {};
+
+  /// Id:t för en token med exakt den här texten (t.ex. "<|tool_call_start|>"), eller null.
+  int? idAv(String text) => _idCache.putIfAbsent(text, () {
+    final b = utf8.encode(text);
+    for (var i = 0; i < _tokens.length; i++) {
+      final t = _tokens[i];
+      if (t.length != b.length) continue;
+      var lika = true;
+      for (var k = 0; k < b.length && lika; k++) {
+        lika = t[k] == b[k];
+      }
+      if (lika) return i;
+    }
+    return null;
+  });
+
+  final Map<String, List<int>> _medCache = {};
+
+  /// Alla tokens som innehåller något av tecknen i [tecken] (t.ex. citattecken).
+  List<int> idsMed(String tecken) => _medCache.putIfAbsent(tecken, () {
+    final sok = [for (final r in tecken.runes) utf8.encode(String.fromCharCode(r))];
+    final ut = <int>[];
+    for (var i = 0; i < _tokens.length; i++) {
+      final t = _tokens[i];
+      for (final b in sok) {
+        var hit = false;
+        for (var k = 0; k + b.length <= t.length && !hit; k++) {
+          var lika = true;
+          for (var j = 0; j < b.length && lika; j++) {
+            lika = t[k + j] == b[j];
+          }
+          hit = lika;
+        }
+        if (hit) {
+          ut.add(i);
+          break;
+        }
+      }
+    }
+    return ut;
+  });
+
   Uint8List bytesOf(int id) => id >= 0 && id < _tokens.length ? _tokens[id] : Uint8List(0);
 
   String decode(List<int> ids) => utf8.decode([for (final i in ids) ...bytesOf(i)], allowMalformed: true);
