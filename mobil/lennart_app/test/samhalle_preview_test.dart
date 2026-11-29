@@ -11,23 +11,23 @@ import 'package:lennart_app/samhalle/simulering.dart';
 import 'package:lennart_app/ui/samhalle_screen.dart';
 import 'package:lennart_app/ui/theme.dart';
 
-/// Låtsashjärna för bilderna: spelar upp ett manus av repliker och handlingar. (Den riktiga hjärnan är modellen.)
+/// Låtsashjärna för bilderna: spelar upp ett manus. (Den riktiga hjärnan är modellen.)
 class _Skadespelare extends Hjarna {
   static const _rader = [
-    'Morning! Did you hear the wolves by the river last night?',
-    'I did, and I could not sleep a wink. My bucket is full though, if you need water.',
-    'I have more bread than I can eat. Two loaves for one bucket?',
-    'Deal! You always drive a fair bargain.',
-    'You look tired. Is the dark forest keeping you up again?',
-    'A little. I keep hearing things between the trees.',
-    'Here, take some water. You need it more than I do.',
-    'That is kind of you. I will remember it.',
-    'Three coins for one water? I am trying to save for a bigger house.',
-    'No deal. Water is worth more than that today.',
-    'Fine, fine. Then tell me the gossip at least.',
-    'They say Olle went to bed hungry. Someone should help him.',
+    'Hi! How has your day been so far?',
+    'Pretty quiet. I spent the morning reading. And yours?',
+    'Busy, but good. I keep thinking about what Olle said yesterday.',
+    'What did he say?',
+    'That we should all meet more often. I think he is right.',
+    'Maybe. It depends on what we would talk about.',
+    'Have you ever considered how much a small group shapes each other?',
+    'All the time. We start to sound alike after a while.',
+    'Together, exactly. Plans solid.',
+    'Together, we are ready. Plans are set.',
+    'I liked our talk last time about the old river bridge.',
+    'Me too. The old river bridge is a good place to think.',
   ];
-  int _i = 0, _h = 0;
+  int _i = 0;
   @override
   Future<HjarnSvar> tank(List<Del> prompt,
       {required int maxTokens,
@@ -37,20 +37,11 @@ class _Skadespelare extends Hjarna {
       List<String> stopp = const [],
       List<String>? val,
       List<Del>? neutral,
-      String? skona}) async {
-    if (val != null) {
-      _h++;
-      String valj(String t) => val.contains(t) ? t : val.first;
-      if (val.contains('accept]')) return HjarnSvar(_h % 3 == 0 ? 'decline]' : 'accept]', const []);
-      return HjarnSvar(switch (_h % 4) {
-        0 => valj('offer 2 food for 1 water]'),
-        1 => valj('give 1 water]'),
-        2 => valj('offer 3 coins for 1 water]'),
-        _ => valj('none]'),
-      }, const []);
-    }
+      String? skona,
+      int? fro}) async {
+    if (val != null) return HjarnSvar(val.first, const []);
     final t = _rader[_i++ % _rader.length];
-    return HjarnSvar('$t"', const [], lastaTokens: 180, nyaTokens: 24, sekunder: 2.4);
+    return HjarnSvar('$t"', const [], lastaTokens: 180, nyaTokens: 24, sekunder: 2.1);
   }
 }
 
@@ -100,7 +91,7 @@ void main() {
       final namn = dark ? 'mork' : 'ljus';
       await expectLater(find.byType(MaterialApp), matchesGoldenFile('preview/s-samtal-$namn.png'));
       if (!dark) return;
-      for (final (flik, fil) in [('Byn', 'byn2'), ('Relationer', 'relationer'), ('Händelser', 'handelser'), ('Ekonomi', 'ekonomi'), ('Hjärna', 'hjarna')]) {
+      for (final (flik, fil) in [('Analys', 'analys'), ('Nätverk', 'natverk'), ('Agenter', 'agenter'), ('Hjärna', 'hjarna')]) {
         await tester.tap(find.text(flik));
         await tester.pumpAndSettle();
         await expectLater(find.byType(MaterialApp), matchesGoldenFile('preview/s-$fil-$namn.png'));
@@ -120,8 +111,8 @@ void main() {
     ));
     await tester.pumpAndSettle();
     await expectLater(find.byType(MaterialApp), matchesGoldenFile('preview/s-dator.png'));
-    await tester.tap(find.text('Relationer'));
+    await tester.tap(find.text('Analys'));
     await tester.pumpAndSettle();
-    await expectLater(find.byType(MaterialApp), matchesGoldenFile('preview/s-dator-relationer.png'));
+    await expectLater(find.byType(MaterialApp), matchesGoldenFile('preview/s-dator-analys.png'));
   }, skip: !enabled);
 }

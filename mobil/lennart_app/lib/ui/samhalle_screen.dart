@@ -1,21 +1,28 @@
-// Samhället: en by av självständiga invånare som möts, pratar och gör affärer – drivna av en LFM-modell.
-// Användaren observerar bara: startar, pausar, tar en replik i taget eller börjar om. Invånarna styrs aldrig härifrån.
+// Samhälle: ett forskningsläge där likadana språkmodellsagenter (LFM2.5) möts två och två och pratar med
+// varandra. Användaren observerar och mäter – startar, pausar, tar en replik i taget, börjar ett nytt
+// experiment och exporterar datan. Agenterna styrs aldrig härifrån.
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../core/catalog.dart';
 import '../core/engine.dart';
+import '../samhalle/analys.dart';
 import '../samhalle/motorhjarna.dart';
 import '../samhalle/simulering.dart';
 import '../samhalle/varld.dart';
 import 'theme.dart';
 
-/// Modeller som kan driva invånarna (LFM2-familjen, som följer chattmallen och rollspelet).
+/// Modeller som kan driva agenterna (LFM2-familjen, som följer chattmallen).
 bool kanDrivaSamhalle(ModelInfo m) => m.json['arkitektur'] == 'lfm2';
 
-/// Byn lever kvar (pausad) när skärmen stängs, så att man kan gå tillbaka till den.
+/// Experimentet lever kvar (pausat) när skärmen stängs, så att man kan gå tillbaka till det.
 class _Kvar {
   static Simulering? sim;
   static String? modellId;
@@ -25,13 +32,13 @@ const _guld = Color(0xFFFFC857);
 const _orange = Color(0xFFFF9F5A);
 
 Color _farg(int id) => HSLColor.fromAHSL(1, (id * 67 + 20) % 360, 0.65, 0.6).toColor();
-
 String _versal(String s) => s.isEmpty ? s : s[0].toUpperCase() + s.substring(1);
+String _procent(double x) => '${(x * 100).round()} %';
 
 class SamhalleScreen extends StatefulWidget {
   final LennartEngine engine;
   final Catalog catalog;
-  final Simulering? sim; // tester: en färdig by med låtsashjärna
+  final Simulering? sim; // tester: ett färdigt experiment med låtsashjärna
   const SamhalleScreen({super.key, required this.engine, required this.catalog, this.sim});
   @override
   State<SamhalleScreen> createState() => _SamhalleScreenState();
@@ -44,7 +51,7 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
   ModelInfo? _modell;
   bool _laddar = false;
   String? _laddfel;
-  int? _vald; // invånaren som visas under Hjärna
+  int? _vald; // agenten som visas under Hjärna
 
   @override
   void initState() {
@@ -58,10 +65,12 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
 
   @override
   void dispose() {
-    _sim.pausa(); // byn står still medan man är någon annanstans
+    _sim.pausa(); // experimentet står still medan man är någon annanstans
     _sub?.cancel();
     super.dispose();
   }
+
+  void _toast(String t) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
 
   Future<bool> _ladda() async {
     final m = _modell;
@@ -97,10 +106,10 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
     if (await _ladda()) await _sim.steg();
   }
 
-  Future<void> _aterstall() async {
+  Future<void> _nytt() async {
     final svar = await showDialog<(Installningar, ModelInfo?)>(
       context: context,
-      builder: (_) => _AterstallDialog(inst: _sim.inst, modeller: _kompatibla, modell: _modell),
+      builder: (_) => _NyttExperiment(inst: _sim.inst, modeller: _kompatibla, modell: _modell),
     );
     if (svar == null) return;
     setState(() {
@@ -111,25 +120,59 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
     _sim.aterstall(svar.$1);
   }
 
+  /// Sparar experimentet som JSON (allt) och CSV (en rad per replik).
+  Future<void> _exportera() async {
+    final json = const JsonEncoder.withIndent('  ').convert(_sim.exportera(modell: _modell?.id));
+    final csv = _sim.exporteraCsv();
+    final namn = 'samhalle-${DateTime.now().toIso8601String().substring(0, 16).replaceAll(':', '')}';
+    try {
+      if (Catalog.isDesktop) {
+        final plats = await getSaveLocation(
+          suggestedName: '$namn.json',
+          acceptedTypeGroups: const [XTypeGroup(label: 'JSON', extensions: ['json'])],
+        );
+        if (plats == null) return;
+        final bas = plats.path.replaceFirst(RegExp(r'\.json$', caseSensitive: false), '');
+        await File('$bas.json').writeAsString(json);
+        await File('$bas.csv').writeAsString(csv);
+        _toast('Sparat: $bas.json och .csv');
+      } else {
+        final rot = Platform.isAndroid ? (await getExternalStorageDirectory()) : null;
+        final mapp = Directory('${(rot ?? await getApplicationDocumentsDirectory()).path}${Platform.pathSeparator}Lennart-experiment');
+        await mapp.create(recursive: true);
+        await File('${mapp.path}${Platform.pathSeparator}$namn.json').writeAsString(json);
+        await File('${mapp.path}${Platform.pathSeparator}$namn.csv').writeAsString(csv);
+        await Clipboard.setData(ClipboardData(text: json));
+        _toast('Sparat i ${mapp.path} och kopierat som JSON');
+      }
+    } catch (e) {
+      _toast('Kunde inte spara: $e');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.c;
     if (_kompatibla.isEmpty && widget.sim == null) return _ingenModell(c);
     final wide = MediaQuery.sizeOf(context).width >= 900;
+    final resurser = _sim.varld.r.resurser;
     final flikar = [
       const Tab(text: 'Samtal'),
-      if (!wide) const Tab(text: 'Byn'),
-      const Tab(text: 'Relationer'),
-      const Tab(text: 'Händelser'),
-      const Tab(text: 'Ekonomi'),
+      const Tab(text: 'Analys'),
+      const Tab(text: 'Nätverk'),
+      if (!wide) const Tab(text: 'Agenter'),
+      if (resurser) const Tab(text: 'Resurser'),
+      if (resurser) const Tab(text: 'Händelser'),
       const Tab(text: 'Hjärna'),
     ];
+    final analys = Analys.av(_sim.varld);
     final vyer = [
       _SamtalsVy(sim: _sim),
-      if (!wide) _byn(),
-      _Relationer(varld: _sim.varld),
-      _HandelseLista(varld: _sim.varld),
-      _Ekonomi(varld: _sim.varld),
+      _AnalysVy(varld: _sim.varld, a: analys),
+      _Natverksvy(varld: _sim.varld),
+      if (!wide) _agenter(),
+      if (resurser) _Ekonomi(varld: _sim.varld),
+      if (resurser) _HandelseLista(varld: _sim.varld),
       _Hjarnvy(sim: _sim, vald: _vald, onVal: (id) => setState(() => _vald = id)),
     ];
     final tabbar = TabBar(
@@ -149,13 +192,13 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
           child: Column(
             children: [
               _topp(c),
-              _siffror(c),
+              _siffror(c, analys),
               if (_laddfel != null || _sim.fel != null) _felruta(c, _laddfel ?? 'Modellen svarade inte: ${_sim.fel}'),
               Expanded(
                 child: wide
                     ? Row(
                         children: [
-                          SizedBox(width: 380, child: _byn()),
+                          SizedBox(width: 340, child: _agenter()),
                           VerticalDivider(width: 1, thickness: 1, color: c.stroke),
                           Expanded(child: flikvy),
                         ],
@@ -179,10 +222,10 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
           children: [
             Icon(Icons.groups_2_outlined, size: 48, color: c.muted),
             const SizedBox(height: 16),
-            Text('Ingen modell kan driva byn än', style: serif.copyWith(color: c.text, fontSize: 22)),
+            Text('Ingen modell kan driva agenterna än', style: serif.copyWith(color: c.text, fontSize: 22)),
             const SizedBox(height: 10),
             Text(
-              'Invånarna drivs av LFM2.5. Importera LFM2.5-350M som .lennart-fil under modellerna i chatten och öppna Samhälle igen.',
+              'Agenterna drivs av LFM2.5. Importera LFM2.5-350M som .lennart-fil under modellerna i chatten och öppna Samhälle igen.',
               textAlign: TextAlign.center,
               style: TextStyle(color: c.muted),
             ),
@@ -195,7 +238,9 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
   Widget _topp(AppColors c) {
     final v = _sim.varld;
     final levande = v.levande.length;
-    final status = _laddar ? 'Läser in ${_modell?.name ?? 'modellen'}…' : (_sim.kor || _sim.upptagen ? _sim.lage : (levande == 0 ? 'Alla har dött' : 'Pausad · ${_sim.lage}'));
+    final status = _laddar
+        ? 'Läser in ${_modell?.name ?? 'modellen'}…'
+        : (_sim.kor || _sim.upptagen ? _sim.lage : (levande == 0 ? 'Alla har dött' : 'Pausad · ${_sim.lage}'));
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 6, 10, 4),
       child: Column(
@@ -203,19 +248,14 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
         children: [
           Row(
             children: [
+              IconButton(tooltip: 'Tillbaka', icon: Icon(Icons.arrow_back_rounded, color: c.text), onPressed: () => Navigator.pop(context)),
+              Expanded(child: Text('Samhälle', style: serif.copyWith(color: c.text, fontSize: 22, fontWeight: FontWeight.w600))),
               IconButton(
-                tooltip: 'Tillbaka',
-                icon: Icon(Icons.arrow_back_rounded, color: c.text),
-                onPressed: () => Navigator.pop(context),
+                tooltip: 'Exportera data (JSON och CSV)',
+                icon: Icon(Icons.download_rounded, color: c.text),
+                onPressed: v.samtal.isEmpty ? null : _exportera,
               ),
-              Expanded(
-                child: Text('Samhälle', style: serif.copyWith(color: c.text, fontSize: 22, fontWeight: FontWeight.w600)),
-              ),
-              IconButton(
-                tooltip: 'Ny by',
-                icon: Icon(Icons.restart_alt_rounded, color: c.text),
-                onPressed: _laddar ? null : _aterstall,
-              ),
+              IconButton(tooltip: 'Nytt experiment', icon: Icon(Icons.restart_alt_rounded, color: c.text), onPressed: _laddar ? null : _nytt),
               IconButton(
                 tooltip: 'En replik',
                 icon: Icon(Icons.skip_next_rounded, color: c.text),
@@ -233,7 +273,7 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
           Padding(
             padding: const EdgeInsets.only(left: 48, right: 8),
             child: Text(
-              'Dag ${v.dag} · $levande av ${v.folk.length} lever · $status',
+              '${v.r.scenario.namn} · ${v.folk.length} agenter · frö ${v.fro} · $status',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(color: c.muted, fontSize: 12.5),
@@ -244,9 +284,8 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
     );
   }
 
-  Widget _siffror(AppColors c) {
+  Widget _siffror(AppColors c, Analys a) {
     final v = _sim.varld;
-    final l = v.levande;
     final perReplik = _sim.modellRepliker == 0 ? null : _sim.modellSekunder / _sim.modellRepliker;
     Widget chip(IconData i, Color f, String t, String tip) => Tooltip(
       message: tip,
@@ -270,13 +309,14 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
         children: [
-          chip(Icons.forum_outlined, c.accent, '${v.samtal.length}', 'Samtal hittills'),
-          chip(Icons.handshake_outlined, Palette.violet, '${v.folk.fold(0, (s, p) => s + p.affarer) ~/ 2}', 'Affärer'),
-          chip(Icons.redeem_outlined, _guld, '${v.folk.fold(0, (s, p) => s + p.gavorGivna)}', 'Gåvor'),
-          chip(Icons.monetization_on_outlined, _guld, '${l.fold(0, (s, p) => s + p.mynt)}', 'Mynt i byn'),
-          chip(Icons.bakery_dining_outlined, _orange, '${l.fold(0, (s, p) => s + p.mat)}', 'Mat i byn'),
-          chip(Icons.water_drop_outlined, Palette.cyan, '${l.fold(0, (s, p) => s + p.vatten)}', 'Vatten i byn'),
-          chip(Icons.block_rounded, Palette.danger, '${v.folk.fold(0, (s, p) => s + p.stoppade)}', 'Handlingar som världen stoppade'),
+          chip(Icons.forum_outlined, c.accent, '${v.samtal.length} samtal', 'Antal samtal'),
+          chip(Icons.chat_bubble_outline_rounded, Palette.cyan, '${a.repliker} repliker', 'Antal repliker'),
+          chip(Icons.short_text_rounded, Palette.violet, '${a.repliker == 0 ? 0 : (a.ord / a.repliker).toStringAsFixed(1)} ord/replik', 'Medellängd'),
+          chip(Icons.repeat_rounded, _orange, 'eko ${_procent(a.eko)}', 'Andel repliker där minst hälften av innehållsorden finns i motpartens förra replik'),
+          if (v.r.resurser) ...[
+            chip(Icons.handshake_outlined, Palette.violet, '${v.folk.fold(0, (s, p) => s + p.affarer) ~/ 2} byten', 'Genomförda byten'),
+            chip(Icons.block_rounded, Palette.danger, '${v.folk.fold(0, (s, p) => s + p.stoppade)} stoppade', 'Handlingar som världen stoppade'),
+          ],
           if (perReplik != null) chip(Icons.speed_rounded, c.muted, '${perReplik.toStringAsFixed(1)} s/replik', 'Modellens tid per replik'),
         ],
       ),
@@ -291,15 +331,15 @@ class _SamhalleScreenState extends State<SamhalleScreen> {
     child: Text(text, style: const TextStyle(color: Palette.danger, fontSize: 13)),
   );
 
-  Widget _byn() {
+  Widget _agenter() {
     final v = _sim.varld;
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
       itemCount: v.folk.length + 1,
       itemBuilder: (_, i) {
-        if (i == v.folk.length) return _Regelruta(r: v.r);
+        if (i == v.folk.length) return _OmExperimentet(r: v.r, inst: _sim.inst);
         final p = v.folk[i];
-        return _InvanarKort(
+        return _AgentKort(
           p: p,
           varld: v,
           pratar: _sim.talarNu == p.id,
@@ -325,13 +365,14 @@ class _SamtalsVy extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.c;
     final v = sim.varld;
-    final lista = v.samtal.reversed.take(60).toList();
+    final lista = v.samtal.reversed.take(80).toList();
     if (lista.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
           child: Text(
-            'Tryck på Starta. Varje dag möts invånarna två och två och pratar – om vad som helst, och om de vill byta något.',
+            'Tryck på Starta. I varje runda möts agenterna två och två och pratar med varandra. '
+            'De har samma instruktioner och inga tilldelade roller – bara namnen skiljer dem åt.',
             textAlign: TextAlign.center,
             style: TextStyle(color: c.muted),
           ),
@@ -367,23 +408,14 @@ class _SamtalsKort extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Icon(Icons.place_outlined, size: 15, color: c.muted),
-              const SizedBox(width: 4),
-              Expanded(
-                child: Text(
-                  'Dag ${s.dag} · ${a.namn} och ${b.namn} ${platser[s.plats].sv.replaceFirst('ditt hus', '${a.namn}s hus')}',
-                  style: TextStyle(color: c.muted, fontSize: 12.5),
-                ),
-              ),
-            ],
+          Text(
+            '${varld.r.resurser ? 'Dag' : 'Runda'} ${s.dag} · samtal ${s.id} · ${a.namn} och ${b.namn}',
+            style: TextStyle(color: c.muted, fontSize: 12.5),
           ),
           const SizedBox(height: 8),
           for (final r in s.repliker) _Bubbla(r: r, varld: varld, hoger: r.vem == s.b),
           if (pratar != null) _Skriver(namn: varld.folk[pratar!].namn, farg: _farg(pratar!), hoger: pratar == s.b),
-          if (s.slut && s.repliker.isEmpty)
-            Text('De sa ingenting till varandra.', style: TextStyle(color: c.muted, fontSize: 13)),
+          if (s.slut && s.repliker.isEmpty) Text('Inget sades.', style: TextStyle(color: c.muted, fontSize: 13)),
         ],
       ),
     );
@@ -451,7 +483,7 @@ class _HandlingsChip extends StatelessWidget {
         ? (Icons.block_rounded, Palette.danger, 'Stoppad: ${h.utfall}')
         : switch (h.namn) {
             'offer' => (Icons.swap_horiz_rounded, Palette.violet, _versal(h.utfall)),
-            'accept' => (Icons.handshake_outlined, Palette.green, 'Affär! ${_versal(h.utfall.replaceFirst('antog: ', ''))}'),
+            'accept' => (Icons.handshake_outlined, Palette.green, 'Byte: ${h.utfall.replaceFirst('antog: ', '')}'),
             'decline' => (Icons.do_not_disturb_alt_rounded, _orange, 'Sa nej'),
             'give' => (Icons.redeem_outlined, _guld, _versal(h.utfall)),
             _ => (Icons.circle_outlined, context.c.muted, h.utfall),
@@ -487,41 +519,283 @@ class _Skriver extends StatelessWidget {
       children: [
         SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: farg)),
         const SizedBox(width: 8),
-        Text('$namn tänker…', style: TextStyle(color: context.c.muted, fontSize: 12.5, fontStyle: FontStyle.italic)),
+        Text('$namn skriver…', style: TextStyle(color: context.c.muted, fontSize: 12.5, fontStyle: FontStyle.italic)),
       ],
     ),
   );
 }
 
-// ───────────────────────────────────────────── invånarna
+// ───────────────────────────────────────────── analys
 
-class _InvanarKort extends StatelessWidget {
-  final Invanare p;
+class _AnalysVy extends StatelessWidget {
+  final Varld varld;
+  final Analys a;
+  const _AnalysVy({required this.varld, required this.a});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    final rubrik = TextStyle(color: c.text, fontWeight: FontWeight.w600, fontSize: 14.5);
+    if (a.repliker == 0) {
+      return Center(child: Text('Mätningarna visas när agenterna har börjat prata.', style: TextStyle(color: c.muted)));
+    }
+    Widget matt(String namn, String varde, String forklaring) => Container(
+      width: 170,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(14), border: Border.all(color: c.stroke)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(varde, style: TextStyle(color: c.text, fontSize: 22, fontWeight: FontWeight.w700)),
+          Text(namn, style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 4),
+          Text(forklaring, style: TextStyle(color: c.muted, fontSize: 11.5, height: 1.3)),
+        ],
+      ),
+    );
+    final rundor = a.rundor;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
+      children: [
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            matt('Ord per replik', (a.ord / a.repliker).toStringAsFixed(1), 'Medellängd på det som sägs.'),
+            matt('Ordvariation', _procent(a.variation), 'Olika ord delat med alla ord (lägre = mer upprepning av samma ord).'),
+            matt('Eko', _procent(a.eko), 'Repliker där minst hälften av innehållsorden (i den kortare av de två) finns i motpartens förra replik.'),
+            matt('Upprepning', _procent(a.upprepning), 'Repliker som på samma sätt liknar något som redan sagts tidigare i experimentet.'),
+            matt('Säger sitt eget namn', _procent(a.sjalvnamn), 'Ett tecken på att modellen blandar ihop vem som talar.'),
+            matt('Nämner en tredje person', _procent(a.tredjePart), 'Pratar om någon som inte är med i samtalet.'),
+          ],
+        ),
+        const SizedBox(height: 20),
+        Text('Per runda', style: rubrik),
+        const SizedBox(height: 8),
+        _Diagram(
+          serier: [
+            ('Ord per replik', Palette.violet, [for (final r in rundor) r.medelOrd]),
+          ],
+          etiketter: (rundor.isEmpty ? 1 : rundor.first.runda, rundor.isEmpty ? 1 : rundor.last.runda),
+          tom: 'Diagrammet visas efter två rundor.',
+        ),
+        const SizedBox(height: 10),
+        _Diagram(
+          serier: [
+            ('Eko %', _orange, [for (final r in rundor) r.ekoAndel * 100]),
+            ('Upprepning %', Palette.cyan, [for (final r in rundor) r.upprepningsAndel * 100]),
+          ],
+          etiketter: (rundor.isEmpty ? 1 : rundor.first.runda, rundor.isEmpty ? 1 : rundor.last.runda),
+          maxY: 100,
+          tom: 'Diagrammet visas efter två rundor.',
+        ),
+        const SizedBox(height: 20),
+        Text('Per agent', style: rubrik),
+        const SizedBox(height: 6),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: DataTable(
+            headingTextStyle: TextStyle(color: c.muted, fontSize: 12, fontWeight: FontWeight.w600),
+            dataTextStyle: TextStyle(color: c.text, fontSize: 13),
+            columnSpacing: 18,
+            headingRowHeight: 34,
+            dataRowMinHeight: 32,
+            dataRowMaxHeight: 36,
+            columns: const [
+              DataColumn(label: Text('Agent')),
+              DataColumn(label: Text('Repliker'), numeric: true),
+              DataColumn(label: Text('Ord/replik'), numeric: true),
+              DataColumn(label: Text('Variation'), numeric: true),
+              DataColumn(label: Text('Frågor'), numeric: true),
+              DataColumn(label: Text('Eko'), numeric: true),
+              DataColumn(label: Text('Upprepning'), numeric: true),
+              DataColumn(label: Text('Eget namn'), numeric: true),
+            ],
+            rows: [
+              for (final m in a.agenter)
+                DataRow(cells: [
+                  DataCell(Row(mainAxisSize: MainAxisSize.min, children: [
+                    CircleAvatar(radius: 4, backgroundColor: _farg(m.id)),
+                    const SizedBox(width: 6),
+                    Text(varld.folk[m.id].namn),
+                  ])),
+                  DataCell(Text('${m.repliker}')),
+                  DataCell(Text(m.medelOrd.toStringAsFixed(1))),
+                  DataCell(Text(_procent(m.variation))),
+                  DataCell(Text(_procent(m.andel(m.fragor)))),
+                  DataCell(Text(_procent(m.andel(m.eko)))),
+                  DataCell(Text(_procent(m.andel(m.upprepningar)))),
+                  DataCell(Text(_procent(m.andel(m.sjalvnamn)))),
+                ]),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        Text('Vanligaste orden', style: rubrik),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final (o, n) in a.vanligaOrd)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(color: c.bubble, borderRadius: BorderRadius.circular(12)),
+                child: Text('$o  $n', style: TextStyle(color: c.text, fontSize: 12.5)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        Text('Uttryck som spreds', style: rubrik),
+        const SizedBox(height: 4),
+        Text('Tre ord i följd som en agent sa först och som andra agenter sedan också sa.', style: TextStyle(color: c.muted, fontSize: 12)),
+        const SizedBox(height: 8),
+        if (a.spridning.isEmpty) Text('Inga än.', style: TextStyle(color: c.muted, fontSize: 13)),
+        for (final s in a.spridning)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Text.rich(
+              TextSpan(children: [
+                TextSpan(text: '"${s.fras}"  ', style: TextStyle(color: c.text, fontWeight: FontWeight.w600)),
+                TextSpan(
+                  text: '${varld.folk[s.forst].namn} → ${s.sedan.map((i) => varld.folk[i].namn).join(', ')}',
+                  style: TextStyle(color: c.muted),
+                ),
+              ]),
+              style: const TextStyle(fontSize: 13),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+// ───────────────────────────────────────────── nätverk
+
+class _Natverksvy extends StatelessWidget {
+  final Varld varld;
+  const _Natverksvy({required this.varld});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    final v = varld;
+    final n = v.folk.length;
+    final repliker = List.generate(n, (_) => List.filled(n, 0));
+    final samtal = List.generate(n, (_) => List.filled(n, 0));
+    for (final s in v.samtal) {
+      samtal[s.a][s.b]++;
+      samtal[s.b][s.a]++;
+      repliker[s.a][s.b] += s.repliker.length;
+      repliker[s.b][s.a] += s.repliker.length;
+    }
+    final par = [
+      for (var a = 0; a < n; a++)
+        for (var b = a + 1; b < n; b++)
+          if (samtal[a][b] > 0) (a, b),
+    ]..sort((x, y) => repliker[y.$1][y.$2].compareTo(repliker[x.$1][x.$2]));
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
+      children: [
+        AspectRatio(
+          aspectRatio: 1.25,
+          child: Container(
+            decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(16), border: Border.all(color: c.stroke)),
+            child: CustomPaint(painter: _Natverk(v, repliker, c, DefaultTextStyle.of(context).style)),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text('Tjockare linje = fler repliker mellan dem.', style: TextStyle(color: c.muted, fontSize: 12)),
+        const SizedBox(height: 16),
+        for (final (a, b) in par)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 3),
+            child: Text(
+              '${v.folk[a].namn} – ${v.folk[b].namn}: ${samtal[a][b]} samtal, ${repliker[a][b]} repliker',
+              style: TextStyle(color: c.text, fontSize: 13.5),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _Natverk extends CustomPainter {
+  final Varld v;
+  final List<List<int>> repliker;
+  final AppColors c;
+  final TextStyle stil;
+  _Natverk(this.v, this.repliker, this.c, this.stil);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final n = v.folk.length;
+    final mitt = size.center(Offset.zero);
+    final radie = math.min(size.width, size.height) * 0.36;
+    Offset pos(int i) => mitt + Offset(math.cos(-math.pi / 2 + 2 * math.pi * i / n), math.sin(-math.pi / 2 + 2 * math.pi * i / n)) * radie;
+    var mest = 1;
+    for (final rad in repliker) {
+      for (final x in rad) {
+        mest = math.max(mest, x);
+      }
+    }
+    for (var a = 0; a < n; a++) {
+      for (var b = a + 1; b < n; b++) {
+        final x = repliker[a][b];
+        canvas.drawLine(
+          pos(a),
+          pos(b),
+          Paint()
+            ..color = x == 0 ? c.stroke : c.accent.withValues(alpha: 0.35 + 0.5 * x / mest)
+            ..strokeWidth = x == 0 ? 1 : 1.5 + 6 * x / mest
+            ..strokeCap = StrokeCap.round,
+        );
+      }
+    }
+    final tp = TextPainter(textDirection: TextDirection.ltr, textAlign: TextAlign.center);
+    for (var i = 0; i < n; i++) {
+      final p = v.folk[i];
+      final f = _farg(i);
+      final o = pos(i);
+      canvas.drawCircle(o, 22, Paint()..color = c.surface);
+      canvas.drawCircle(o, 22, Paint()..color = f.withValues(alpha: p.levande ? 0.25 : 0.08));
+      canvas.drawCircle(
+        o,
+        22,
+        Paint()
+          ..color = f.withValues(alpha: p.levande ? 1 : 0.4)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
+      tp.text = TextSpan(text: p.namn[0], style: stil.copyWith(color: f, fontSize: 16, fontWeight: FontWeight.w700));
+      tp.layout();
+      tp.paint(canvas, o - Offset(tp.width / 2, tp.height / 2));
+      tp.text = TextSpan(text: p.namn, style: stil.copyWith(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600));
+      tp.layout();
+      final under = o.dy > mitt.dy + 1 || (o.dy - mitt.dy).abs() < 1;
+      tp.paint(canvas, Offset(o.dx - tp.width / 2, under ? o.dy + 26 : o.dy - 26 - tp.height));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _Natverk old) => true;
+}
+
+// ───────────────────────────────────────────── agenterna
+
+class _AgentKort extends StatelessWidget {
+  final Agent p;
   final Varld varld;
   final bool pratar, vald;
   final VoidCallback onTap;
-  const _InvanarKort({required this.p, required this.varld, required this.pratar, required this.vald, required this.onTap});
+  const _AgentKort({required this.p, required this.varld, required this.pratar, required this.vald, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final c = context.c;
     final f = _farg(p.id);
-    final kansla = [
-      if (p.hungrigIgar && p.torstigIgar)
-        'Gick hungrig och törstig till sängs'
-      else if (p.hungrigIgar)
-        'Gick hungrig till sängs'
-      else if (p.torstigIgar)
-        'Gick törstig till sängs',
-    ];
-    final vanner = [
-      for (final o in varld.folk)
-        if (o.id != p.id && varld.asikt(p.id, o.id) >= 2) o.namn,
-    ];
-    final ovanner = [
-      for (final o in varld.folk)
-        if (o.id != p.id && varld.asikt(p.id, o.id) <= -1) o.namn,
-    ];
+    final ord = varld.samtal.expand((s) => s.repliker).where((r) => r.vem == p.id).fold(0, (n, r) => n + ordenI(r.text).length);
+    final resurser = varld.r.resurser;
     return AnimatedContainer(
       duration: const Duration(milliseconds: 250),
       margin: const EdgeInsets.only(bottom: 10),
@@ -529,7 +803,6 @@ class _InvanarKort extends StatelessWidget {
         color: c.surface,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: pratar ? c.accent : (vald ? f.withValues(alpha: 0.7) : c.stroke), width: pratar ? 1.6 : 1),
-        boxShadow: pratar ? [BoxShadow(color: c.accent.withValues(alpha: 0.18), blurRadius: 16)] : null,
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
@@ -544,60 +817,34 @@ class _InvanarKort extends StatelessWidget {
                 Row(
                   children: [
                     CircleAvatar(
-                      radius: 17,
+                      radius: 15,
                       backgroundColor: f.withValues(alpha: 0.2),
                       child: Text(p.namn[0], style: TextStyle(color: f, fontWeight: FontWeight.w700)),
                     ),
                     const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Text(p.namn, style: TextStyle(color: c.text, fontWeight: FontWeight.w700, fontSize: 16)),
-                              const SizedBox(width: 6),
-                              Icon(p.yrke == Yrke.bonde ? Icons.agriculture_rounded : Icons.water_drop_rounded, size: 15, color: c.muted),
-                              const SizedBox(width: 3),
-                              Text(p.yrke.sv, style: TextStyle(color: c.muted, fontSize: 12.5)),
-                            ],
-                          ),
-                          Text(
-                            '${_versal(personligheter[p.personlighet].sv)} · vill ${malLista[p.mal].sv}',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: c.muted, fontSize: 12),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (pratar)
-                      SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: c.accent))
-                    else if (!p.levande)
-                      Icon(Icons.sentiment_very_dissatisfied_outlined, size: 18, color: c.muted),
+                    Expanded(child: Text(p.namn, style: TextStyle(color: c.text, fontWeight: FontWeight.w700, fontSize: 16))),
+                    if (pratar) SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: c.accent)),
                   ],
                 ),
-                const SizedBox(height: 6),
-                Text(_versal(intressen[p.intresse].sv.replaceFirst('Du ', '').replaceAll(' du ', ' hen ')), style: TextStyle(color: c.muted, fontSize: 12, fontStyle: FontStyle.italic)),
-                const SizedBox(height: 10),
-                _Stapel('Hälsa', p.halsa, Palette.green),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    _Vara(Icons.monetization_on_outlined, _guld, p.mynt),
-                    _Vara(Icons.bakery_dining_outlined, _orange, p.mat),
-                    _Vara(Icons.water_drop_outlined, Palette.cyan, p.vatten),
-                    const Spacer(),
-                    Text('${p.samtal} samtal · ${p.affarer} affärer', style: TextStyle(color: c.muted, fontSize: 11.5)),
+                const SizedBox(height: 8),
+                Text('${p.samtal} samtal · ${p.repliker} repliker · $ord ord', style: TextStyle(color: c.muted, fontSize: 12.5)),
+                if (resurser) ...[
+                  const SizedBox(height: 10),
+                  _Stapel('Hälsa', p.halsa, Palette.green),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      _Vara(Icons.monetization_on_outlined, _guld, p.mynt),
+                      _Vara(Icons.bakery_dining_outlined, _orange, p.mat),
+                      _Vara(Icons.water_drop_outlined, Palette.cyan, p.vatten),
+                      const Spacer(),
+                      Text('får ${p.yrke.sv}', style: TextStyle(color: c.muted, fontSize: 11.5)),
+                    ],
+                  ),
+                  if (!p.levande) ...[
+                    const SizedBox(height: 6),
+                    Text('Dog dag ${p.dogDag} (${p.dodsorsak})', style: TextStyle(color: c.text, fontSize: 13)),
                   ],
-                ),
-                if (!p.levande || kansla.isNotEmpty || vanner.isNotEmpty || ovanner.isNotEmpty) const SizedBox(height: 8),
-                if (!p.levande)
-                  Text('Dog dag ${p.dogDag} av ${p.dodsorsak}', style: TextStyle(color: c.text, fontSize: 13))
-                else ...[
-                  for (final k in kansla) Text(k, style: const TextStyle(color: Palette.danger, fontSize: 12.5)),
-                  if (vanner.isNotEmpty) Text('Tycker om ${vanner.join(', ')}', style: TextStyle(color: c.text.withValues(alpha: 0.85), fontSize: 12.5)),
-                  if (ovanner.isNotEmpty) Text('Irriterad på ${ovanner.join(', ')}', style: TextStyle(color: c.text.withValues(alpha: 0.85), fontSize: 12.5)),
                 ],
               ],
             ),
@@ -655,9 +902,10 @@ class _Vara extends StatelessWidget {
   );
 }
 
-class _Regelruta extends StatelessWidget {
+class _OmExperimentet extends StatelessWidget {
   final Regler r;
-  const _Regelruta({required this.r});
+  final Installningar inst;
+  const _OmExperimentet({required this.r, required this.inst});
   @override
   Widget build(BuildContext context) {
     final c = context.c;
@@ -667,15 +915,16 @@ class _Regelruta extends StatelessWidget {
         data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
           tilePadding: EdgeInsets.zero,
-          title: Text('Byns regler', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+          title: Text('Om experimentet', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
           children: [
             Text(
-              'Varje morgon får bönderna ${r.skord} mat och vattenbärarna ${r.skord} vatten. Sedan möts invånarna två och två '
-              'i ${r.moten} rundor och pratar högst ${r.maxRepliker} repliker. På kvällen äter alla 1 mat och dricker 1 vatten; '
-              'det som saknas kostar ${r.skadaPerSaknad} hälsa, och vid 0 dör man. Det finns ingen affär.\n'
-              'En replik kan avslutas med en handling: föreslå ett byte, anta, säga nej eller ge en gåva. Världen kontrollerar '
-              'allt – att man har det man ger, att båda har det som krävs när ett byte antas – och ord ändrar aldrig något.\n'
-              'Vad de tycker om varandra ändras av det som faktiskt händer: affärer och gåvor gör folk glada, nej och svek gör dem sura.',
+              'Alla agenter är samma modell med samma instruktioner; bara namnen skiljer dem åt. Ingen har tilldelad '
+              'personlighet, mål eller ämne. I varje runda paras de slumpvis två och två (helst inte samma par igen) och '
+              'pratar högst ${r.maxRepliker} repliker. '
+              '${r.minne ? 'Var och en ser de sista replikerna från sina tre senaste samtal. ' : 'De minns inte tidigare samtal. '}'
+              '${r.resurser ? 'Med resurser får hälften ${r.skord} mat och hälften ${r.skord} vatten varje morgon, alla behöver 1 av varje på kvällen, och efter varje replik kan agenten föreslå ett byte, svara på ett eller ge bort något. Världen kontrollerar allt. ' : 'Det finns inga varor, behov eller handlingar – bara samtal. '}'
+              'Temperatur ${inst.temperatur.toStringAsFixed(2)}. Varje replik har ett eget frö som bestäms av experimentets frö, '
+              'så samma inställningar och samma modell ger samma samtal.',
               style: TextStyle(color: c.muted, fontSize: 12.5, height: 1.5),
             ),
             const SizedBox(height: 8),
@@ -686,137 +935,7 @@ class _Regelruta extends StatelessWidget {
   }
 }
 
-// ───────────────────────────────────────────── relationer
-
-class _Relationer extends StatelessWidget {
-  final Varld varld;
-  const _Relationer({required this.varld});
-  @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    final v = varld;
-    final par = <(int, int, int)>[
-      for (final a in v.folk)
-        for (final b in v.folk)
-          if (a.id != b.id && v.asikt(a.id, b.id) != 0) (a.id, b.id, v.asikt(a.id, b.id)),
-    ]..sort((x, y) => y.$3.abs().compareTo(x.$3.abs()));
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
-      children: [
-        AspectRatio(
-          aspectRatio: 1.25,
-          child: Container(
-            decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(16), border: Border.all(color: c.stroke)),
-            child: CustomPaint(painter: _Natverk(v, c, DefaultTextStyle.of(context).style)),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Container(width: 16, height: 3, color: Palette.green),
-            const SizedBox(width: 5),
-            Text('tycker om', style: TextStyle(color: c.muted, fontSize: 12)),
-            const SizedBox(width: 14),
-            Container(width: 16, height: 3, color: Palette.danger),
-            const SizedBox(width: 5),
-            Text('ogillar', style: TextStyle(color: c.muted, fontSize: 12)),
-            const SizedBox(width: 14),
-            Text('Tjockare linje = starkare', style: TextStyle(color: c.muted, fontSize: 12)),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Text('Vad de tycker om varandra', style: TextStyle(color: c.text, fontWeight: FontWeight.w600, fontSize: 14.5)),
-        const SizedBox(height: 6),
-        if (par.isEmpty)
-          Text('Ingen har bildat sig någon uppfattning än. Det ändras av affärer, gåvor och nej.', style: TextStyle(color: c.muted, fontSize: 13)),
-        for (final (a, b, x) in par)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 3),
-            child: Row(
-              children: [
-                CircleAvatar(radius: 4, backgroundColor: _farg(a)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '${v.folk[a].namn} → ${v.folk[b].namn}: ${_ord(x)}',
-                    style: TextStyle(color: c.text, fontSize: 13.5),
-                  ),
-                ),
-                Text(x > 0 ? '+$x' : '$x', style: TextStyle(color: x > 0 ? Palette.green : Palette.danger, fontWeight: FontWeight.w600)),
-              ],
-            ),
-          ),
-      ],
-    );
-  }
-
-  static String _ord(int x) => switch (x) {
-    3 => 'litar helt på',
-    2 => 'tycker mycket om',
-    1 => 'gillar',
-    -1 => 'är lite irriterad på',
-    -2 => 'ogillar',
-    _ => 'står inte ut med',
-  };
-}
-
-class _Natverk extends CustomPainter {
-  final Varld v;
-  final AppColors c;
-  final TextStyle stil;
-  _Natverk(this.v, this.c, this.stil);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final n = v.folk.length;
-    final mitt = size.center(Offset.zero);
-    final radie = math.min(size.width, size.height) * 0.36;
-    Offset pos(int i) => mitt + Offset(math.cos(-math.pi / 2 + 2 * math.pi * i / n), math.sin(-math.pi / 2 + 2 * math.pi * i / n)) * radie;
-    for (var a = 0; a < n; a++) {
-      for (var b = a + 1; b < n; b++) {
-        final x = (v.asikt(a, b) + v.asikt(b, a)) / 2;
-        final dott = !v.folk[a].levande || !v.folk[b].levande;
-        final farg = x == 0 ? c.stroke : (x > 0 ? Palette.green : Palette.danger);
-        canvas.drawLine(
-          pos(a),
-          pos(b),
-          Paint()
-            ..color = x == 0 ? farg : farg.withValues(alpha: dott ? 0.25 : 0.45 + 0.18 * x.abs())
-            ..strokeWidth = x == 0 ? 1 : 1.5 + 2.2 * x.abs()
-            ..strokeCap = StrokeCap.round,
-        );
-      }
-    }
-    final tp = TextPainter(textDirection: TextDirection.ltr, textAlign: TextAlign.center);
-    for (var i = 0; i < n; i++) {
-      final p = v.folk[i];
-      final f = _farg(i);
-      final o = pos(i);
-      canvas.drawCircle(o, 22, Paint()..color = c.surface);
-      canvas.drawCircle(o, 22, Paint()..color = f.withValues(alpha: p.levande ? 0.25 : 0.08));
-      canvas.drawCircle(
-        o,
-        22,
-        Paint()
-          ..color = f.withValues(alpha: p.levande ? 1 : 0.4)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2,
-      );
-      tp.text = TextSpan(text: p.namn[0], style: stil.copyWith(color: f, fontSize: 16, fontWeight: FontWeight.w700));
-      tp.layout();
-      tp.paint(canvas, o - Offset(tp.width / 2, tp.height / 2));
-      tp.text = TextSpan(text: p.levande ? p.namn : '${p.namn} †', style: stil.copyWith(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600));
-      tp.layout();
-      final under = o.dy > mitt.dy + 1 || (o.dy - mitt.dy).abs() < 1;
-      tp.paint(canvas, Offset(o.dx - tp.width / 2, under ? o.dy + 26 : o.dy - 26 - tp.height));
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _Natverk old) => true;
-}
-
-// ───────────────────────────────────────────── händelser
+// ───────────────────────────────────────────── resurser
 
 class _HandelseLista extends StatelessWidget {
   final Varld varld;
@@ -831,7 +950,6 @@ class _HandelseLista extends StatelessWidget {
       itemCount: n,
       itemBuilder: (_, i) {
         final h = l[l.length - 1 - i];
-        final nyDag = i == n - 1 || l[l.length - 2 - i].dag != h.dag;
         final (ikon, farg) = switch (h.typ) {
           HandelseTyp.affar => (Icons.handshake_outlined, Palette.violet),
           HandelseTyp.gava => (Icons.redeem_outlined, _guld),
@@ -839,40 +957,29 @@ class _HandelseLista extends StatelessWidget {
           HandelseTyp.samtal => (Icons.forum_outlined, Palette.cyan),
           HandelseTyp.stoppad => (Icons.block_rounded, Palette.danger),
           HandelseTyp.maltid => (Icons.no_meals_outlined, Palette.danger),
-          HandelseTyp.dod => (Icons.local_florist_outlined, c.muted),
-          HandelseTyp.tid => (Icons.wb_sunny_outlined, c.accent),
+          HandelseTyp.dod => (Icons.remove_circle_outline_rounded, c.muted),
+          HandelseTyp.tid => (Icons.schedule_rounded, c.accent),
         };
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 5),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(padding: const EdgeInsets.only(top: 1, right: 10), child: Icon(ikon, size: 15, color: farg)),
-                  Expanded(
-                    child: Text(
-                      h.text,
-                      style: TextStyle(color: h.typ == HandelseTyp.stoppad ? Palette.danger.withValues(alpha: 0.9) : c.text, fontSize: 13.5),
-                    ),
-                  ),
-                ],
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(width: 46, child: Text('dag ${h.dag}', style: TextStyle(color: c.muted, fontSize: 11.5))),
+              Padding(padding: const EdgeInsets.only(top: 1, right: 8), child: Icon(ikon, size: 15, color: farg)),
+              Expanded(
+                child: Text(
+                  h.text,
+                  style: TextStyle(color: h.typ == HandelseTyp.stoppad ? Palette.danger.withValues(alpha: 0.9) : c.text, fontSize: 13.5),
+                ),
               ),
-            ),
-            if (nyDag && i != n - 1)
-              Padding(
-                padding: const EdgeInsets.only(top: 8, bottom: 4),
-                child: Text('Dag ${l[l.length - 2 - i].dag}', style: TextStyle(color: c.muted, fontSize: 12, fontWeight: FontWeight.w600)),
-              ),
-          ],
+            ],
+          ),
         );
       },
     );
   }
 }
-
-// ───────────────────────────────────────────── ekonomi
 
 class _Ekonomi extends StatelessWidget {
   final Varld varld;
@@ -882,61 +989,29 @@ class _Ekonomi extends StatelessWidget {
     final c = context.c;
     final h = varld.historik;
     final rubrik = TextStyle(color: c.text, fontWeight: FontWeight.w600, fontSize: 14.5);
-    final folk = [...varld.folk]..sort((a, b) => (b.mynt + b.mat + b.vatten).compareTo(a.mynt + a.mat + a.vatten));
-    final mat = h.reversed.map((o) => o.matPris).whereType<double>().firstOrNull;
-    final vatten = h.reversed.map((o) => o.vattenPris).whereType<double>().firstOrNull;
     final erb = [
       for (final s in varld.samtal.reversed)
         for (final e in s.erbjudanden.reversed) (s.dag, e),
     ].take(14).toList();
+    final etiketter = (h.isEmpty ? 0 : h.first.dag - 1, h.isEmpty ? 0 : h.last.dag - 1);
     return ListView(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
       children: [
-        Text('Tillgångar i byn (vid dagens slut)', style: rubrik),
+        Text('Varor i omlopp (vid dagens slut)', style: rubrik),
         const SizedBox(height: 8),
-        _Diagram(serier: [
-          ('Mynt', _guld, [for (final o in h) o.mynt.toDouble()]),
-          ('Mat', _orange, [for (final o in h) o.mat.toDouble()]),
-          ('Vatten', Palette.cyan, [for (final o in h) o.vatten.toDouble()]),
-        ], start: h.isEmpty ? 1 : h.first.dag),
-        const SizedBox(height: 18),
-        Text('Medelhälsa och levande', style: rubrik),
-        const SizedBox(height: 8),
-        _Diagram(serier: [
-          ('Hälsa', Palette.green, [for (final o in h) o.medelHalsa]),
-          ('Levande ×10', Palette.violet, [for (final o in h) o.levande * 10.0]),
-        ], start: h.isEmpty ? 1 : h.first.dag, maxY: 100),
-        const SizedBox(height: 18),
-        Text('Vem har vad', style: rubrik),
-        const SizedBox(height: 8),
-        for (final p in folk)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Row(
-              children: [
-                CircleAvatar(radius: 4, backgroundColor: _farg(p.id)),
-                const SizedBox(width: 8),
-                SizedBox(width: 64, child: Text(p.namn, style: TextStyle(color: p.levande ? c.text : c.muted, fontWeight: FontWeight.w600))),
-                _Vara(Icons.monetization_on_outlined, _guld, p.mynt),
-                _Vara(Icons.bakery_dining_outlined, _orange, p.mat),
-                _Vara(Icons.water_drop_outlined, Palette.cyan, p.vatten),
-                const Spacer(),
-                Text('${p.affarer} aff · ${p.gavorGivna} gåvor · ${p.nejSagda} nej', style: TextStyle(color: c.muted, fontSize: 11.5)),
-              ],
-            ),
-          ),
-        const SizedBox(height: 18),
-        Text('Priser i byten', style: rubrik),
-        const SizedBox(height: 6),
-        Text(
-          mat == null && vatten == null
-              ? 'Ingen har bytt mot mynt än.'
-              : [
-                  if (mat != null) 'Mat: ${mat.toStringAsFixed(1)} mynt styck',
-                  if (vatten != null) 'Vatten: ${vatten.toStringAsFixed(1)} mynt styck',
-                ].join('\n'),
-          style: TextStyle(color: c.text, fontSize: 13.5, height: 1.5),
+        _Diagram(
+          serier: [
+            ('Mynt', _guld, [for (final o in h) o.mynt.toDouble()]),
+            ('Mat', _orange, [for (final o in h) o.mat.toDouble()]),
+            ('Vatten', Palette.cyan, [for (final o in h) o.vatten.toDouble()]),
+          ],
+          etiketter: etiketter,
+          tom: 'Diagrammet fylls på varje kväll.',
         ),
+        const SizedBox(height: 18),
+        Text('Medelhälsa', style: rubrik),
+        const SizedBox(height: 8),
+        _Diagram(serier: [('Hälsa', Palette.green, [for (final o in h) o.medelHalsa])], etiketter: etiketter, maxY: 100, tom: 'Diagrammet fylls på varje kväll.'),
         const SizedBox(height: 18),
         Text('Senaste erbjudanden', style: rubrik),
         const SizedBox(height: 6),
@@ -965,9 +1040,10 @@ class _Ekonomi extends StatelessWidget {
 
 class _Diagram extends StatelessWidget {
   final List<(String, Color, List<double>)> serier;
-  final int start;
+  final (int, int) etiketter; // första och sista rundan/dagen
   final double? maxY;
-  const _Diagram({required this.serier, required this.start, this.maxY});
+  final String tom;
+  const _Diagram({required this.serier, required this.etiketter, required this.tom, this.maxY});
   @override
   Widget build(BuildContext context) {
     final c = context.c;
@@ -987,16 +1063,16 @@ class _Diagram extends StatelessWidget {
                   children: [
                     Container(width: 10, height: 3, color: s.$2),
                     const SizedBox(width: 5),
-                    Text('${s.$1}${s.$3.isEmpty ? '' : ' ${s.$3.last.round()}'}', style: TextStyle(color: c.muted, fontSize: 12)),
+                    Text('${s.$1}${s.$3.isEmpty ? '' : ' ${s.$3.last.toStringAsFixed(s.$3.last < 10 ? 1 : 0)}'}', style: TextStyle(color: c.muted, fontSize: 12)),
                   ],
                 ),
             ],
           ),
           const SizedBox(height: 8),
           SizedBox(
-            height: 130,
+            height: 120,
             child: n < 2
-                ? Center(child: Text('Diagrammet fylls på varje kväll.', style: TextStyle(color: c.muted, fontSize: 12.5)))
+                ? Center(child: Text(tom, style: TextStyle(color: c.muted, fontSize: 12.5)))
                 : CustomPaint(size: Size.infinite, painter: _Linjer(serier, c, maxY, DefaultTextStyle.of(context).style)),
           ),
           if (n >= 2)
@@ -1004,9 +1080,9 @@ class _Diagram extends StatelessWidget {
               padding: const EdgeInsets.only(top: 4, left: 28),
               child: Row(
                 children: [
-                  Text('start', style: TextStyle(color: c.muted, fontSize: 10.5)),
+                  Text('${etiketter.$1}', style: TextStyle(color: c.muted, fontSize: 10.5)),
                   const Spacer(),
-                  Text('dag ${start + n - 2}', style: TextStyle(color: c.muted, fontSize: 10.5)),
+                  Text('${etiketter.$2}', style: TextStyle(color: c.muted, fontSize: 10.5)),
                 ],
               ),
             ),
@@ -1108,29 +1184,21 @@ class _Hjarnvy extends StatelessWidget {
         ),
         const SizedBox(height: 12),
         Text(
-          'Exakt vad ${p.namn} fick se inför sin senaste replik och vad modellen svarade. '
-          'Var och en har sin egen prompt – de andra syns bara genom det de säger och gör.',
+          'Exakt vad ${p.namn} fick se inför sin senaste replik och vad modellen svarade. Var och en har sin egen prompt; '
+          'de andra syns bara genom det de säger.',
           style: TextStyle(color: c.muted, fontSize: 12.5),
         ),
         const SizedBox(height: 10),
         if (t == null)
           Text('${p.namn} har inte sagt något än.', style: TextStyle(color: c.muted))
         else ...[
-          Theme(
-            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-            child: ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              initiallyExpanded: false,
-              title: Text('Vem ${p.namn} är och vad hen vet (systemprompt)', style: TextStyle(color: c.text, fontSize: 14)),
-              children: [SelectableText(t.system, style: mono.copyWith(color: c.muted, fontSize: 11.5, height: 1.45))],
-            ),
-          ),
+          _Ruta(rubrik: 'Systemprompt', text: t.system, farg: c.muted, kod: true),
           for (final (roll, text) in t.meddelanden)
             _Ruta(rubrik: roll == 'user' ? 'Hörde' : '${p.namn} sa tidigare', text: text, farg: roll == 'user' ? Palette.cyan : c.muted),
           _Ruta(
             rubrik: t.klar
                 ? 'Modellen svarade · ${t.sekunder.toStringAsFixed(1)} s · läste ${t.lastaTokens} och skrev ${t.nyaTokens} tokens'
-                : 'Modellen tänker…',
+                : 'Modellen skriver…',
             text: t.klar ? '"${t.svar}' : '…',
             farg: c.accent,
             kod: true,
@@ -1163,7 +1231,7 @@ class _Ruta extends StatelessWidget {
           const SizedBox(height: 4),
           SelectableText(
             text,
-            style: kod ? mono.copyWith(color: c.text, fontSize: 12.5, height: 1.4) : TextStyle(color: c.text, fontSize: 13, height: 1.4),
+            style: kod ? mono.copyWith(color: c.text, fontSize: 12, height: 1.4) : TextStyle(color: c.text, fontSize: 13, height: 1.4),
           ),
         ],
       ),
@@ -1171,23 +1239,21 @@ class _Ruta extends StatelessWidget {
   }
 }
 
-// ───────────────────────────────────────────── ny by
+// ───────────────────────────────────────────── nytt experiment
 
-class _AterstallDialog extends StatefulWidget {
+class _NyttExperiment extends StatefulWidget {
   final Installningar inst;
   final List<ModelInfo> modeller;
   final ModelInfo? modell;
-  const _AterstallDialog({required this.inst, required this.modeller, required this.modell});
+  const _NyttExperiment({required this.inst, required this.modeller, required this.modell});
   @override
-  State<_AterstallDialog> createState() => _AterstallDialogState();
+  State<_NyttExperiment> createState() => _NyttExperimentState();
 }
 
-class _AterstallDialogState extends State<_AterstallDialog> {
-  late int _antal = widget.inst.antal;
-  late int _fro = widget.inst.fro;
-  late Sprak _sprak = widget.inst.sprak;
+class _NyttExperimentState extends State<_NyttExperiment> {
+  late Installningar _i = widget.inst;
   late ModelInfo? _modell = widget.modell;
-  late final _froText = TextEditingController(text: '$_fro');
+  late final _froText = TextEditingController(text: '${widget.inst.fro}');
 
   @override
   void dispose() {
@@ -1198,73 +1264,99 @@ class _AterstallDialogState extends State<_AterstallDialog> {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
+    final etikett = TextStyle(color: c.text, fontWeight: FontWeight.w600);
+    final hjalp = TextStyle(color: c.muted, fontSize: 12);
     return AlertDialog(
       backgroundColor: c.surface,
-      title: Text('Ny by', style: serif.copyWith(color: c.text)),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Allt nuvarande försvinner: invånare, samtal, ägodelar och relationer.', style: TextStyle(color: c.muted, fontSize: 13)),
-            const SizedBox(height: 16),
-            Text('Invånare: $_antal', style: TextStyle(color: c.text, fontWeight: FontWeight.w600)),
-            Slider(value: _antal.toDouble(), min: 2, max: 8, divisions: 6, onChanged: (v) => setState(() => _antal = v.round())),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _froText,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(labelText: 'Frö (samma frö ger samma invånare)'),
-                    onChanged: (t) => _fro = int.tryParse(t) ?? _fro,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Slumpa',
-                  icon: const Icon(Icons.casino_outlined),
-                  onPressed: () => setState(() {
-                    _fro = math.Random().nextInt(100000);
-                    _froText.text = '$_fro';
-                  }),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            Text('Språk i byn', style: TextStyle(color: c.text, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 6),
-            SegmentedButton<Sprak>(
-              segments: const [
-                ButtonSegment(value: Sprak.engelska, label: Text('Engelska')),
-                ButtonSegment(value: Sprak.svenska, label: Text('Svenska')),
-              ],
-              selected: {_sprak},
-              onSelectionChanged: (s) => setState(() => _sprak = s.first),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'LFM2.5 pratar mycket bättre engelska. Händelser, regler och knappar visas alltid på svenska.',
-              style: TextStyle(color: c.muted, fontSize: 12),
-            ),
-            if (widget.modeller.length > 1) ...[
-              const SizedBox(height: 16),
-              Text('Modell', style: TextStyle(color: c.text, fontWeight: FontWeight.w600)),
-              DropdownButton<ModelInfo>(
-                value: _modell,
-                isExpanded: true,
-                items: [for (final m in widget.modeller) DropdownMenuItem(value: m, child: Text(m.name))],
-                onChanged: (m) => setState(() => _modell = m),
+      title: Text('Nytt experiment', style: serif.copyWith(color: c.text)),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Scenario', style: etikett),
+              const SizedBox(height: 6),
+              SegmentedButton<Scenario>(
+                segments: const [
+                  ButtonSegment(value: Scenario.samtal, label: Text('Fritt samtal')),
+                  ButtonSegment(value: Scenario.resurser, label: Text('Med resurser')),
+                ],
+                selected: {_i.scenario},
+                onSelectionChanged: (s) => setState(() => _i = _i.copyWith(scenario: s.first)),
               ),
+              const SizedBox(height: 4),
+              Text(
+                _i.scenario == Scenario.samtal
+                    ? 'Agenterna pratar bara med varandra. Inga varor, behov eller handlingar.'
+                    : 'Agenterna har mat, vatten och mynt, behöver mat och vatten varje kväll och kan byta och ge.',
+                style: hjalp,
+              ),
+              const SizedBox(height: 14),
+              Text('Agenter: ${_i.antal}', style: etikett),
+              Slider(value: _i.antal.toDouble(), min: 2, max: 8, divisions: 6, onChanged: (v) => setState(() => _i = _i.copyWith(antal: v.round()))),
+              Text('Repliker per samtal: ${_i.repliker}', style: etikett),
+              Slider(value: _i.repliker.toDouble(), min: 2, max: 12, divisions: 10, onChanged: (v) => setState(() => _i = _i.copyWith(repliker: v.round()))),
+              Text('Temperatur: ${_i.temperatur.toStringAsFixed(2)}', style: etikett),
+              Slider(value: _i.temperatur, min: 0.2, max: 1.2, divisions: 20, onChanged: (v) => setState(() => _i = _i.copyWith(temperatur: v))),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text('Minne av tidigare samtal', style: etikett),
+                subtitle: Text('Agenten ser de sista replikerna från sina tre senaste samtal.', style: hjalp),
+                value: _i.minne,
+                onChanged: (b) => setState(() => _i = _i.copyWith(minne: b)),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _froText,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(labelText: 'Frö (samma frö = samma körning)'),
+                      onChanged: (t) => _i = _i.copyWith(fro: int.tryParse(t) ?? _i.fro),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Slumpa',
+                    icon: const Icon(Icons.casino_outlined),
+                    onPressed: () => setState(() {
+                      _i = _i.copyWith(fro: math.Random().nextInt(100000));
+                      _froText.text = '${_i.fro}';
+                    }),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Text('Språk', style: etikett),
+              const SizedBox(height: 6),
+              SegmentedButton<Sprak>(
+                segments: const [
+                  ButtonSegment(value: Sprak.engelska, label: Text('Engelska')),
+                  ButtonSegment(value: Sprak.svenska, label: Text('Svenska')),
+                ],
+                selected: {_i.sprak},
+                onSelectionChanged: (s) => setState(() => _i = _i.copyWith(sprak: s.first)),
+              ),
+              const SizedBox(height: 4),
+              Text('LFM2.5 är mycket bättre på engelska.', style: hjalp),
+              if (widget.modeller.length > 1) ...[
+                const SizedBox(height: 14),
+                Text('Modell', style: etikett),
+                DropdownButton<ModelInfo>(
+                  value: _modell,
+                  isExpanded: true,
+                  items: [for (final m in widget.modeller) DropdownMenuItem(value: m, child: Text(m.name))],
+                  onChanged: (m) => setState(() => _modell = m),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('Avbryt')),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, (widget.inst.copyWith(antal: _antal, fro: _fro, sprak: _sprak), _modell)),
-          child: const Text('Skapa byn'),
-        ),
+        FilledButton(onPressed: () => Navigator.pop(context, (_i, _modell)), child: const Text('Starta nytt')),
       ],
     );
   }

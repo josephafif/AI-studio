@@ -15,7 +15,8 @@ class MotorHjarna extends Hjarna {
       List<String> stopp = const [],
       List<String>? val,
       List<Del>? neutral,
-      String? skona}) async {
+      String? skona,
+      int? fro}) async {
     final m = await motor.raw([for (final d in prompt) d.json],
         maxTokens: maxTokens,
         temperature: temperatur,
@@ -25,7 +26,8 @@ class MotorHjarna extends Hjarna {
         stopp: stopp,
         val: val,
         neutral: neutral == null ? null : [for (final d in neutral) d.json],
-        skona: skona);
+        skona: skona,
+        fro: fro);
     return HjarnSvar(
       m['text'] as String,
       (m['ids'] as List).cast<int>(),

@@ -205,19 +205,19 @@ class LennartEngine {
   /// [straff] > 1 gör det mindre troligt att modellen upprepar tokens ur [straffText] eller sitt eget svar.
   Future<Map> raw(List<Map<String, Object?>> delar,
       {int maxTokens = 80, double temperature = 0.3, int topK = 40, int minstText = 0, double straff = 1, String? straffText,
-      List<String> stopp = const [], List<String>? val, List<Map<String, Object?>>? neutral, String? skona}) async {
+      List<String> stopp = const [], List<String>? val, List<Map<String, Object?>>? neutral, String? skona, int? fro}) async {
     await _ensure();
     _stop.value = 0;
     final nr = ++_rawNr; // svar på ett avbrutet äldre anrop får inte tas för det här
     final reply = _events.stream.firstWhere((m) => (m['type'] == 'raw' || m['type'] == 'rawError') && m['nr'] == nr);
-    _cmd!.send({'cmd': 'raw', 'nr': nr, 'delar': delar, 'maxTokens': maxTokens, 'temperature': temperature, 'topK': topK, 'minstText': minstText, 'straff': straff, 'straffText': straffText, 'stopp': stopp, 'val': val, 'neutral': neutral, 'skona': skona, 'stop': _stop.address});
+    _cmd!.send({'cmd': 'raw', 'nr': nr, 'delar': delar, 'maxTokens': maxTokens, 'temperature': temperature, 'topK': topK, 'minstText': minstText, 'straff': straff, 'straffText': straffText, 'stopp': stopp, 'val': val, 'neutral': neutral, 'skona': skona, 'fro': fro, 'stop': _stop.address});
     final m = await reply;
     if (m['type'] == 'rawError') throw StateError(m['message'] as String);
     return m;
   }
 }
 
-final _slump = math.Random();
+var _slump = math.Random();
 
 /// Styrd generering: väljer token för token bland fortsättningarna som leder till något av [val].
 /// Med [neutral] (logits från en neutral prompt) väljs det första steget efter skillnaden mot dem, så att
@@ -283,8 +283,14 @@ List<int> delarTillIds(BpeTokenizer tok, List delar) {
 }
 
 /// Kör en rå generering och återanvänder cachen ([cache] är de token som modellen redan har läst).
-Map<String, Object?> koraRa(Motor model, BpeTokenizer tok, Map m, List<int> cache, bool Function() stoppad, int Function(double, int, List<int>) sample) {
+Map<String, Object?> koraRa(Motor model, BpeTokenizer tok, Map m, List<int> cache, bool Function() stoppad, int Function(double, int, List<int>) sample,
+    {void Function(int)? seedFn}) {
   final sw = Stopwatch()..start();
+  final fro = m['fro'] as int?;
+  if (fro != null) {
+    seedFn?.call(fro);
+    _slump = math.Random(fro);
+  }
   final ids = delarTillIds(tok, m['delar'] as List);
   final maxTokens = m['maxTokens'] as int;
   if (ids.isEmpty) throw ArgumentError('tom prompt');
@@ -413,7 +419,7 @@ void _main(SendPort toUi) {
         final stop = Pointer<Int32>.fromAddress(m['stop'] as int);
         if (model == null || tok == null) throw StateError('Ingen modell är inläst.');
         final mod = model!;
-        toUi.send({...koraRa(mod, tok!, m, cache, () => stop.value != 0, mod.sample), 'nr': m['nr']});
+        toUi.send({...koraRa(mod, tok!, m, cache, () => stop.value != 0, mod.sample, seedFn: mod.seed), 'nr': m['nr']});
       } catch (e) {
         cache.clear();
         toUi.send({'type': 'rawError', 'nr': m['nr'], 'message': '$e'.replaceFirst('Bad state: ', '')});

@@ -144,6 +144,9 @@ class NativeModel implements Motor {
     return [for (var i = 0; i < n; i++) Float32List.fromList(all.sublist(i * v, (i + 1) * v))];
   }
 
+  /// Startar om slumpen från [fro] (samma frö och samma logits ger samma val).
+  void seed(int fro) => _rng.value = (fro * 2862933555777941757 + 3037000493) | 1;
+
   int sample(double temperature, int topK, List<int> banned) {
     final b = calloc<Int32>(banned.length);
     for (var i = 0; i < banned.length; i++) {

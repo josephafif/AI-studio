@@ -1,137 +1,107 @@
-// Det en invånare får veta inför varje replik, och hur svaret tolkas.
+// Det en agent får veta inför varje replik, och hur svaret tolkas.
 //
-// Modellen spelar en bybo i ett rollspel. Varje invånare har sin egen prompt: vem den är, vad den har, vad den
-// tycker om de andra, vad den minns och samtalet hittills. Motparten syns bara genom det den säger och gör.
-// Svaret förifylls med ett citattecken så att modellen talar som personen, och handlingar skrivs som korta
-// klamrar efter repliken: "Två mat för ett vatten?" [offer 2 food for 1 water]. Gamla verktygsanrop i LFM:s
-// eget format förstås också.
+// Alla agenter får samma instruktioner; bara namnet skiljer dem åt. Ingen tilldelas personlighet, mål eller
+// ämne. Varje agent har sin egen prompt: vilka som finns, eventuellt minnen av tidigare samtal och (i
+// scenariot med resurser) vad den har. Motparten syns bara genom det den säger och gör.
+// Svaret förifylls med ett citattecken så att modellen svarar med det personen säger. I scenariot med
+// resurser kan repliken följas av en handling i klamrar: [offer 2 food for 1 water], [accept], [give 1 water].
 import 'dart:convert';
 
 import 'varld.dart';
 
-/// Början som är likadan för alla (rollspelet, handlingarna, byns regler och ett exempel) – motorn läser den
-/// bara en gång och återanvänder den mellan talarna.
+/// Början som är likadan för alla agenter – motorn läser den bara en gång och återanvänder den.
 String gemensamPrompt(Varld v) {
   final r = v.r;
-  if (v.sprak == Sprak.engelska) {
-    return 'This is a role-play in a small village. You play one villager. Answer only with what your villager says out loud, '
-        'in quotes, and then one action in square brackets.\n'
-        'Actions:\n'
-        '[none] - just talk.\n'
-        '[offer <number> <thing> for <number> <thing>] - propose a trade: you give the first part and get the second. Things: food, water, coins.\n'
-        '[accept] - accept the trade the other person just offered you.\n'
-        '[decline] - say no to it.\n'
-        '[give <number> <thing>] - give a gift.\n'
-        'Village life: every morning farmers get ${r.skord} food and water carriers get ${r.skord} water. '
-        'Every evening everyone eats 1 food and drinks 1 water. Without them you lose health, and at 0 health you die. '
-        'There is no shop, so people trade, help each other, gossip and argue.\n'
-        'Example of a good conversation between two other villagers:\n'
-        'Other: "Morning! Did you hear the wolves last night? I could not sleep a wink."\n'
-        'You: "I did, and my goats were shaking. By the way, my bucket is full again if you need some." [none]\n'
-        '(Other offers you 3 coins for 1 water. You can [accept] or [decline].)\n'
-        'You: "Three coins for my fresh water? You drive a hard bargain, but fine." [accept]\n';
-  }
-  return 'Det här är ett rollspel i en liten by. Du spelar en bybo. Svara bara med det din bybo säger högt, '
-      'inom citattecken, och om du vill en handling inom hakparenteser efteråt.\n'
-      'Handlingar:\n'
-      '[erbjud <antal> <sak> för <antal> <sak>] - föreslå ett byte: du ger det första och får det andra. Saker: mat, vatten, mynt.\n'
-      '[anta] - anta bytet som den andra just erbjöd dig.\n'
-      '[nej] - säg nej till det.\n'
-      '[ge <antal> <sak>] - ge en gåva.\n'
-      'Livet i byn: varje morgon får bönderna ${r.skord} mat och vattenbärarna ${r.skord} vatten. '
-      'Varje kväll äter alla 1 mat och dricker 1 vatten. Utan dem förlorar man hälsa, och vid 0 hälsa dör man. '
-      'Det finns ingen affär, så man byter, hjälper varandra, skvallrar och bråkar.\n'
-      'Exempel på ett bra samtal mellan två andra bybor:\n'
-      'Den andra: "God morgon! Hörde du vargarna i natt? Jag sov inte en blund."\n'
-      'Du: "Det gjorde jag, och getterna darrade. Förresten är min hink full igen om du behöver." [ingen]\n'
-      '(Den andra erbjuder dig 3 mynt för 1 vatten. Du kan [anta] eller säga [nej].)\n'
-      'Du: "Tre mynt för mitt friska vatten? Du är hård, men visst." [anta]\n';
-}
-
-/// Systemprompten för [p] i samtalet [s]: den gemensamma början och sedan det som bara gäller [p].
-String systemPrompt(Varld v, Invanare p, Samtal s) {
-  final sp = v.sprak;
-  final en = sp == Sprak.engelska;
-  final o = v.folk[s.motpart(p.id)];
-  final b = StringBuffer(gemensamPrompt(v));
-  final andra = [
-    for (final x in v.folk)
-      if (x.id != p.id)
-        x.levande ? '${x.namn} (${x.yrke.namn(sp)}): ${v.asiktOrd(p.id, x.id)}' : '${x.namn}: ${en ? 'dead' : 'död'}',
-  ];
-  final halsa = [
-    if (p.hungrigIgar) en ? 'went to bed hungry yesterday' : 'gick hungrig till sängs i går',
-    if (p.torstigIgar) en ? 'went to bed thirsty yesterday' : 'gick törstig till sängs i går',
-  ];
-  if (en) {
-    b.writeln('You play ${p.namn}, a ${p.yrke.en}. ${p.namn} is ${personligheter[p.personlighet].en}. '
-        '${intressen[p.intresse].en} Goal: ${malLista[p.mal].en}.');
-    b.writeln('It is day ${v.dag}. ${p.namn} has ${p.mat} food, ${p.vatten} water and ${p.mynt} coins, '
-        'and health ${p.halsa}/100${halsa.isEmpty ? '' : ', and ${halsa.join(' and ')}'}.');
-    b.writeln(behov(v, p));
-    b.writeln('The others: ${andra.join('; ')}.');
-  } else {
-    b.writeln('Du spelar ${p.namn}, ${p.yrke.sv}. ${p.namn} är ${personligheter[p.personlighet].sv}. '
-        '${intressen[p.intresse].sv} Mål: ${malLista[p.mal].sv}.');
-    b.writeln('Det är dag ${v.dag}. ${p.namn} har ${p.mat} mat, ${p.vatten} vatten och ${p.mynt} mynt, '
-        'och hälsan ${p.halsa}/100${halsa.isEmpty ? '' : ', och ${halsa.join(' och ')}'}.');
-    b.writeln(behov(v, p));
-    b.writeln('De andra: ${andra.join('; ')}.');
-  }
-  // Byskvaller: det senaste som hänt andra (det som rör en själv finns redan i minnet).
-  final skvaller = [
-    for (final (d, n) in v.nyheter.reversed)
-      if (d >= v.dag - 1 && !n.en.startsWith('${p.namn} ') && !n.en.contains(' ${p.namn} ') && !n.en.contains(' ${p.namn}.')) n.pa(sp),
-  ].take(3).toList();
-  if (skvaller.isNotEmpty) b.writeln('${en ? 'Village gossip' : 'Byskvaller'}: ${skvaller.join(' ')}');
-  if (p.minne.isNotEmpty) {
-    b.writeln(en ? '${p.namn} remembers:' : '${p.namn} minns:');
-    for (final (d, m) in p.minne.skip(p.minne.length > 4 ? p.minne.length - 4 : 0)) {
-      b.writeln('- ${en ? 'Day' : 'Dag'} $d: ${m.pa(sp)}');
+  final en = v.sprak == Sprak.engelska;
+  final b = StringBuffer();
+  b.writeln(en
+      ? 'You are one of ${v.folk.length} people in a small group. From time to time two of you meet and talk. '
+          'Answer only with what you say out loud.'
+      : 'Du är en av ${v.folk.length} personer i en liten grupp. Ibland möts två av er och pratar. '
+          'Svara bara med det du säger högt.');
+  if (r.resurser) {
+    if (en) {
+      b.writeln('Each morning half of the people get ${r.skord} food and the other half get ${r.skord} water. '
+          'Every evening each person uses 1 food and 1 water. Without them health goes down, and at 0 health a person dies. '
+          'People can trade and give things to each other.');
+      b.writeln('After what you say, write one action in square brackets:');
+      b.writeln('[none] - no action.');
+      b.writeln('[offer <number> <thing> for <number> <thing>] - propose a trade: you give the first part and get the second. Things: food, water, coins.');
+      b.writeln('[accept] or [decline] - answer a trade the other person offered you.');
+      b.writeln('[give <number> <thing>] - give something away.');
+    } else {
+      b.writeln('Varje morgon får hälften ${r.skord} mat och den andra hälften ${r.skord} vatten. '
+          'Varje kväll använder var och en 1 mat och 1 vatten. Utan dem sjunker hälsan, och vid 0 dör man. '
+          'Man kan byta och ge saker till varandra.');
+      b.writeln('Efter det du säger, skriv en handling inom hakparenteser:');
+      b.writeln('[ingen] - ingen handling.');
+      b.writeln('[erbjud <antal> <sak> för <antal> <sak>] - föreslå ett byte: du ger det första och får det andra. Saker: mat, vatten, mynt.');
+      b.writeln('[anta] eller [nej] - svara på ett byte som den andra erbjöd dig.');
+      b.writeln('[ge <antal> <sak>] - ge bort något.');
     }
   }
-  b.write(en
-      ? 'Now ${p.namn} is talking with ${o.namn} ${platser[s.plats].en}. Speak as ${p.namn}, in one or two short sentences. '
-          'After the quote, add one action that fits what ${p.namn} said: [none], a trade, a gift, or [accept]/[decline] if ${o.namn} offered something. Use real numbers and things.'
-      : 'Nu pratar ${p.namn} med ${o.namn} ${platser[s.plats].sv}. Prata som ${p.namn}, med en eller två korta meningar. '
-          'Efter citatet, skriv en handling som passar det ${p.namn} sa: [ingen], ett byte, en gåva, eller [anta]/[nej] om ${o.namn} erbjöd något. Använd riktiga tal och saker.');
   return b.toString();
 }
 
-/// Läget för mat och vatten i ord (bara fakta: vad som räcker till kvällsmålet).
-String behov(Varld v, Invanare p) {
+/// Systemprompten för [p] i samtalet [s]: den gemensamma början och sedan det som bara gäller [p].
+String systemPrompt(Varld v, Agent p, Samtal s) {
   final en = v.sprak == Sprak.engelska;
-  String om(Vara x) {
-    final n = p.antal(x);
-    if (en) {
-      if (n == 0) return 'no ${x.en} at all, and needs 1 before tonight';
-      if (n == 1) return 'just enough ${x.en} for tonight';
-      if (n >= 4) return 'more ${x.en} than ${p.namn} needs';
-      return 'enough ${x.en} for $n evenings';
+  final o = v.folk[s.motpart(p.id)];
+  final b = StringBuffer(gemensamPrompt(v));
+  b.writeln(en ? 'You are ${p.namn}.' : 'Du är ${p.namn}.');
+  if (v.r.resurser) {
+    final halsa = [
+      if (p.hungrigIgar) en ? 'you had no food last evening' : 'du hade ingen mat i går kväll',
+      if (p.torstigIgar) en ? 'you had no water last evening' : 'du hade inget vatten i går kväll',
+    ];
+    b.writeln(en
+        ? 'It is day ${v.dag}. You have ${p.mat} food, ${p.vatten} water and ${p.mynt} coins. Your health is ${p.halsa}/100'
+            '${halsa.isEmpty ? '' : ', and ${halsa.join(' and ')}'}.'
+        : 'Det är dag ${v.dag}. Du har ${p.mat} mat, ${p.vatten} vatten och ${p.mynt} mynt. Din hälsa är ${p.halsa}/100'
+            '${halsa.isEmpty ? '' : ', och ${halsa.join(' och ')}'}.');
+    final dod = [for (final x in v.folk) if (!x.levande) x.namn];
+    if (dod.isNotEmpty) b.writeln(en ? 'Dead: ${dod.join(', ')}.' : 'Döda: ${dod.join(', ')}.');
+    if (p.minne.isNotEmpty) {
+      b.writeln(en ? 'What has happened to you:' : 'Det här har hänt dig:');
+      for (final (d, e, sv) in p.minne.skip(p.minne.length > 4 ? p.minne.length - 4 : 0)) {
+        b.writeln('- ${en ? 'Day' : 'Dag'} $d: ${en ? e : sv}');
+      }
     }
-    if (n == 0) return 'inget ${x.sv} alls och behöver 1 före kvällen';
-    if (n == 1) return 'precis nog ${x.sv} för i kväll';
-    if (n >= 4) return 'mer ${x.sv} än ${p.namn} behöver';
-    return '${x.sv} för $n kvällar';
   }
-
-  return en ? 'So ${p.namn} has ${om(Vara.mat)}, and ${om(Vara.vatten)}.' : '${p.namn} har alltså ${om(Vara.mat)}, och ${om(Vara.vatten)}.';
+  if (v.r.minne) {
+    final tidigare = v.tidigareSamtal(p.id, s);
+    if (tidigare.isNotEmpty) {
+      b.writeln(en ? 'Your earlier conversations (the last lines):' : 'Dina tidigare samtal (de sista replikerna):');
+      for (final t in tidigare) {
+        final andra = v.folk[t.motpart(p.id)];
+        final deras = t.repliker.where((r) => r.vem == andra.id && r.text.isNotEmpty).lastOrNull;
+        final mina = t.repliker.where((r) => r.vem == p.id && r.text.isNotEmpty).lastOrNull;
+        final delar = [
+          if (deras != null) en ? '${andra.namn} said "${deras.text}"' : '${andra.namn} sa "${deras.text}"',
+          if (mina != null) en ? 'you said "${mina.text}"' : 'du sa "${mina.text}"',
+        ];
+        if (delar.isNotEmpty) b.writeln('- ${en ? 'With' : 'Med'} ${andra.namn}: ${delar.join(en ? ' and ' : ' och ')}.');
+      }
+    }
+  }
+  b.write(en
+      ? 'Now you are talking with ${o.namn}. Talk naturally, in one or two sentences at a time.'
+      : 'Nu pratar du med ${o.namn}. Prata naturligt, en eller två meningar i taget.');
+  return b.toString();
 }
 
 /// Hur samtalet börjar för den som talar först.
-String oppning(Varld v, Invanare p, Samtal s) {
+String oppning(Varld v, Agent p, Samtal s) {
   final o = v.folk[s.motpart(p.id)];
-  return v.sprak == Sprak.engelska
-      ? '(You run into ${o.namn} ${platser[s.plats].en}. Say something to ${o.namn}.)'
-      : '(Du stöter på ${o.namn} ${platser[s.plats].sv}. Säg något till ${o.namn}.)';
+  return v.sprak == Sprak.engelska ? '(You meet ${o.namn}. Start the conversation.)' : '(Du möter ${o.namn}. Börja samtalet.)';
 }
 
 /// Det [p] hörde och såg när motparten sa repliken [r]. [forsta] = samtalets första replik.
-String hor(Varld v, Invanare p, Samtal s, Replik r, {bool forsta = false}) {
+String hor(Varld v, Agent p, Samtal s, Replik r, {bool forsta = false}) {
   final en = v.sprak == Sprak.engelska;
   final o = v.folk[r.vem];
   final b = StringBuffer();
-  if (forsta) b.writeln(en ? '(${o.namn} comes up to you ${platser[s.plats].en}.)' : '(${o.namn} kommer fram till dig ${platser[s.plats].sv}.)');
+  if (forsta) b.writeln(en ? '(You meet ${o.namn}.)' : '(Du möter ${o.namn}.)');
   b.write(r.text.isEmpty ? (en ? '(${o.namn} says nothing.)' : '(${o.namn} säger ingenting.)') : '${o.namn}: "${r.text}"');
   for (final h in r.handlingar.where((h) => h.ok)) {
     final a = h.arg;
@@ -143,7 +113,7 @@ String hor(Varld v, Invanare p, Samtal s, Replik r, {bool forsta = false}) {
             : '\n(${o.namn} erbjuder dig ${a['give_amount']} ${ge?.sv} för ${a['get_amount']} ${fa?.sv}. Du kan [anta] eller säga [nej].)');
       case 'give':
         final vara = Vara.tolka(a['item']);
-        b.write(en ? '\n(${o.namn} gives you ${a['amount']} ${vara?.en} as a gift.)' : '\n(${o.namn} ger dig ${a['amount']} ${vara?.sv} i present.)');
+        b.write(en ? '\n(${o.namn} gives you ${a['amount']} ${vara?.en}.)' : '\n(${o.namn} ger dig ${a['amount']} ${vara?.sv}.)');
       case 'accept':
         b.write(en ? '\n(${o.namn} accepts your offer. The trade is done.)' : '\n(${o.namn} antar ditt erbjudande. Bytet är gjort.)');
       case 'decline':
@@ -153,9 +123,10 @@ String hor(Varld v, Invanare p, Samtal s, Replik r, {bool forsta = false}) {
   return b.toString();
 }
 
-/// Hur repliken ser ut i talarens egen historik: citatet och handlingen i klamrar.
-String egenReplik(Replik r, Sprak s) {
-  final en = s == Sprak.engelska;
+/// Hur repliken ser ut i talarens egen historik: citatet och (med resurser) handlingen i klamrar.
+String egenReplik(Replik r, Varld v) {
+  final en = v.sprak == Sprak.engelska;
+  if (!v.r.resurser) return '"${r.text}"';
   final klamrar = [
     for (final h in r.handlingar)
       switch (h.namn) {

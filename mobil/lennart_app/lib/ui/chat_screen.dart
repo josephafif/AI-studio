@@ -1475,7 +1475,7 @@ class _HistoryDrawerState extends State<_HistoryDrawer> {
               'Samhälle',
               style: TextStyle(color: c.text, fontWeight: FontWeight.w600),
             ),
-            subtitle: Text('En by där AI-invånare klarar sig själva', style: TextStyle(color: c.muted, fontSize: 12)),
+            subtitle: Text('AI-agenter som pratar med varandra', style: TextStyle(color: c.muted, fontSize: 12)),
             onTap: widget.onSamhalle,
           ),
           Padding(
