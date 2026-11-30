@@ -97,6 +97,31 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: r
 .svar .text { font-size: 18px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .svar .text.fel { color: var(--danger); }
 .markor::after { content: "▍"; color: var(--acc); animation: blink 1s steps(2) infinite; margin-left: 1px; }
+/* Formaterad text (Markdown) i svaren */
+.svar .text > *, .svar .text blockquote > * { margin: 0; }
+.svar .text > * + * { margin-top: 12px; }
+.svar .text blockquote > * + * { margin-top: 6px; }
+.svar .text h1, .svar .text h2, .svar .text h3, .svar .text h4, .svar .text h5, .svar .text h6 { font-weight: 700; line-height: 1.3; font-size: 1em; }
+.svar .text h1, .svar .text h2 { font-family: var(--serif); }
+.svar .text h1 { font-size: 1.4em; } .svar .text h2 { font-size: 1.25em; } .svar .text h3 { font-size: 1.12em; }
+.svar .text code { font-family: var(--mono); font-size: .88em; background: var(--bubble); border-radius: 4px; padding: 1px 4px; }
+.svar .text a { color: var(--acc); }
+.svar .text blockquote { border-left: 3px solid color-mix(in srgb, var(--acc) 60%, transparent); padding-left: 12px; color: var(--muted); }
+.svar .text hr { border: 0; border-top: 1px solid var(--stroke); }
+.punkt { display: flex; } .punkt + .punkt { margin-top: 4px; }
+.punkt > span { flex: none; width: 18px; color: var(--muted); font-weight: 600; } .punkt > span.nr { width: 28px; color: inherit; }
+.punkt > div { flex: 1; min-width: 0; }
+.kodblock { background: var(--bubble); border: 1px solid var(--stroke); border-radius: 10px; }
+.kodtopp { display: flex; align-items: center; justify-content: space-between; padding: 4px 4px 0 12px; color: var(--muted); font-size: 13px; line-height: 1; }
+.kodtopp button { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); }
+.kodtopp button:hover { background: var(--glass); color: var(--text); }
+.kodtopp svg { width: 16px; height: 16px; }
+.svar .kodblock pre { margin: 0; padding: 4px 12px 12px; overflow-x: auto; white-space: pre; overflow-wrap: normal; }
+.svar .kodblock code { background: none; padding: 0; font-size: .86em; line-height: 1.45; }
+.tabell { overflow-x: auto; }
+.tabell table { border-collapse: collapse; }
+.tabell th, .tabell td { border: 1px solid var(--stroke); padding: 7px 10px; overflow-wrap: normal; }
+.tabell th { background: var(--bubble); font-weight: 700; }
 @keyframes blink { 50% { opacity: 0; } }
 .meta { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--muted); font-size: 14.5px; }
 .meta button { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; color: var(--muted); }
@@ -273,6 +298,130 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: r
 const $ = (s) => document.querySelector(s);
 const E = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const sov = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+/* ───────────────────────────── formaterad text (Markdown)
+   Samma tolkning som appen (lib/ui/markdown.dart). Allt byggs som DOM-noder och modellens text hamnar
+   bara i textnoder, så den kan aldrig bli HTML. En markering utan slut (medan texten strömmar in) visas som den är. */
+const MD = {
+  rubrik: /^(#{1,6})\s+(.*?)\s*#*\s*$/, linje: /^\s{0,3}([-*_])(\s*\1){2,}\s*$/, punkt: /^(\s*)([-*+•]|\d{1,3}[.)])\s+(.*)$/,
+  staket: /^\s*(```|~~~)\s*([\w+#.-]*)/, skiljare: /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/,
+};
+const mdOrd = (c) => /[\p{L}\p{N}]/u.test(c || '');
+function mdRad(text, el) {
+  let i = 0, buf = '';
+  const spara = () => { if (buf) { el.append(buf); buf = ''; } };
+  const inne = (tag, a, b) => { spara(); const s = E(tag); mdRad(text.slice(a, b), s); el.append(s); return s; };
+  while (i < text.length) {
+    const c = text[i], rest = text.slice(i);
+    if (c === '`') {
+      const n = /^`+/.exec(rest)[0].length, slut = text.indexOf('`'.repeat(n), i + n);
+      if (slut > i) { spara(); el.append(E('code', null, text.slice(i + n, slut).trim())); i = slut + n; continue; }
+    }
+    if ((rest.startsWith('**') || rest.startsWith('__')) && i + 2 < text.length && text[i + 2].trim()) {
+      const m = rest.slice(0, 2);
+      let slut = text.indexOf(m, i + 2);
+      while (slut >= 0 && slut + 2 < text.length && text[slut + 2] === m[0]) slut++;
+      if (slut > i + 2 && text[slut - 1].trim() && (m === '**' || !mdOrd(text[slut + 2]))) { inne('strong', i + 2, slut); i = slut + 2; continue; }
+    }
+    if (rest.startsWith('~~')) {
+      const slut = text.indexOf('~~', i + 2);
+      if (slut > i + 2) { inne('del', i + 2, slut); i = slut + 2; continue; }
+    }
+    if ((c === '*' || c === '_') && i + 1 < text.length && text[i + 1].trim() && text[i + 1] !== c && (c === '*' || !mdOrd(text[i - 1]))) {
+      let slut = i + 1;
+      for (;;) {
+        slut = text.indexOf(c, slut);
+        if (slut < 0) break;
+        const dubbel = text[slut + 1] === c;
+        if (!dubbel && text[slut - 1].trim() && (c === '*' || !mdOrd(text[slut + 1]))) break;
+        slut += dubbel ? 2 : 1;
+      }
+      if (slut > i + 1) { inne('em', i + 1, slut); i = slut + 1; continue; }
+    }
+    if (c === '[') {
+      const m = /^\[([^\]\n]+)\]\(([^)\s]+)\)/.exec(rest);
+      if (m) {
+        spara();
+        const a = E(/^https?:\/\//i.test(m[2]) ? 'a' : 'span');
+        if (a.tagName === 'A') { a.href = m[2]; a.target = '_blank'; a.rel = 'noopener noreferrer'; } else a.style.color = 'var(--acc)';
+        mdRad(m[1], a); el.append(a); i += m[0].length; continue;
+      }
+    }
+    if (c === '\\' && i + 1 < text.length && '\\`*_{}[]()#+-.!~|>'.includes(text[i + 1])) { buf += text[i + 1]; i += 2; continue; }
+    buf += c; i++;
+  }
+  spara();
+}
+function mdCeller(rad) { let t = rad.trim(); if (t.startsWith('|')) t = t.slice(1); if (t.endsWith('|')) t = t.slice(0, -1); return t.split('|').map((c) => c.trim()); }
+/** Lägger in texten i rot som block. Ger det sista textelementet (där markören ska stå). */
+function md(text, rot) {
+  const rader = text.replace(/\r\n/g, '\n').split('\n');
+  let i = 0, stycke = [], sista = null, m;
+  const rad = (tag, s, foralder) => { const e = E(tag); mdRad(s, e); foralder.append(e); sista = e; return e; };
+  const avsluta = () => { if (stycke.length) { rad('p', stycke.join('\n'), rot); stycke = []; } };
+  while (i < rader.length) {
+    const r = rader[i];
+    if ((m = MD.staket.exec(r))) {
+      avsluta();
+      const kod = [];
+      i++;
+      while (i < rader.length && !rader[i].trimStart().startsWith(m[1])) kod.push(rader[i++]);
+      i++;
+      const kodText = kod.join('\n'), ram = E('div', 'kodblock'), topp = E('div', 'kodtopp'), kop = E('button'), pre = E('pre'), kodEl = E('code', null, kodText);
+      kop.innerHTML = IKON.kopiera; kop.title = 'Kopiera koden'; kop.setAttribute('aria-label', 'Kopiera koden');
+      kop.onclick = () => { (navigator.clipboard ? navigator.clipboard.writeText(kodText) : Promise.reject()).then(() => notis('Koden är kopierad'), () => notis('Kunde inte kopiera')); };
+      topp.append(E('span', null, m[2] || 'kod'), kop); pre.append(kodEl); ram.append(topp, pre); rot.append(ram); sista = kodEl;
+      continue;
+    }
+    if (!r.trim()) { avsluta(); i++; continue; }
+    if ((m = MD.rubrik.exec(r))) { avsluta(); rad('h' + m[1].length, m[2], rot); i++; continue; }
+    if (MD.linje.test(r) && !stycke.length) { rot.append(E('hr')); i++; continue; }
+    if (r.includes('|') && i + 1 < rader.length && MD.skiljare.test(rader[i + 1]) && rader[i + 1].includes('-')) {
+      avsluta();
+      const just = mdCeller(rader[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'));
+      const ram = E('div', 'tabell'), tab = E('table'), thead = E('thead'), tbody = E('tbody'), huvud = E('tr'), n = mdCeller(r).length;
+      mdCeller(r).forEach((c, k) => { rad('th', c, huvud).style.textAlign = just[k] || 'left'; });
+      thead.append(huvud);
+      i += 2;
+      while (i < rader.length && rader[i].includes('|') && rader[i].trim()) {
+        const tr = E('tr'), cl = mdCeller(rader[i]);
+        for (let k = 0; k < n; k++) rad('td', cl[k] || '', tr).style.textAlign = just[k] || 'left';
+        tbody.append(tr); i++;
+      }
+      tab.append(thead, tbody); ram.append(tab); rot.append(ram);
+      continue;
+    }
+    if (r.trimStart().startsWith('>')) {
+      avsluta();
+      const inne = [];
+      while (i < rader.length && rader[i].trimStart().startsWith('>')) inne.push(rader[i++].trimStart().slice(1).replace(/^ /, ''));
+      const bq = E('blockquote'); rot.append(bq); sista = md(inne.join('\n'), bq) || sista;
+      continue;
+    }
+    if ((m = MD.punkt.exec(r)) && !(stycke.length && /^\d/.test(m[2]))) {
+      avsluta();
+      const bas = m[1].length, lista = E('div', 'lista');
+      let forra = null;
+      rot.append(lista);
+      while (i < rader.length) {
+        const q = MD.punkt.exec(rader[i]);
+        if (q) {
+          const niva = Math.floor(Math.min(Math.max(q[1].replace(/\t/g, '    ').length - bas, 0), 12) / 2), num = /^\d/.test(q[2]);
+          const p = E('div', 'punkt');
+          p.style.paddingLeft = 4 + niva * 18 + 'px';
+          p.append(E('span', num ? 'nr' : null, num ? q[2].replace(')', '.') : ['•', '–', '·'][niva % 3]));
+          forra = rad('div', q[3], p); lista.append(p); i++;
+        } else if (forra && rader[i].trim() && /^\s{2,}/.test(rader[i])) {
+          forra.append('\n'); mdRad(rader[i].trim(), forra); i++;
+        } else break;
+      }
+      continue;
+    }
+    stycke.push(r); i++;
+  }
+  avsluta();
+  return sista;
+}
 const IKON = {
   kopiera: '<svg viewBox="0 0 24 24"><path d="M9 18q-.8 0-1.4-.6T7 16V4q0-.8.6-1.4T9 2h9q.8 0 1.4.6T20 4v12q0 .8-.6 1.4T18 18H9Zm0-2h9V4H9v12Zm-4 6q-.8 0-1.4-.6T3 20V6h2v14h11v2H5Z"/></svg>',
   igen: '<svg viewBox="0 0 24 24"><path d="M12 20q-3.4 0-5.7-2.3T4 12q0-3.4 2.3-5.7T12 4q1.7 0 3.3.7 1.5.7 2.7 2V4h2v7h-7V9h4.2q-.8-1.4-2.2-2.2T12 6Q9.5 6 7.8 7.8T6 12q0 2.5 1.8 4.3T12 18q1.9 0 3.5-1.1t2.2-2.9h2.1q-.7 2.7-2.8 4.3T12 20Z"/></svg>',
@@ -666,7 +815,9 @@ function byggMeddelande(m, sist) {
   if (m.drafts && (m.drafts.length || (m.generar && m.niva !== 'snabb'))) d.append(byggTank(m));
   const visaText = m.text || (m.generar && m.niva === 'snabb');
   if (visaText) {
-    const t = E('div', 'text' + (m.fel ? ' fel' : '') + (m.generar && (m.niva === 'snabb' || m.niva === 'djupPlus') ? ' markor' : ''), m.text);
+    const t = E('div', 'text' + (m.fel ? ' fel' : ''));
+    const sista = m.fel ? ((t.textContent = m.text), null) : md(m.text, t);
+    if (m.generar && (m.niva === 'snabb' || m.niva === 'djupPlus')) (sista || t).classList.add('markor');
     d.append(t);
   }
   if (m.osaker) { const o = E('div', 'osaker'); o.innerHTML = IKON.info; o.append(E('span', null, 'Osäker – dubbelkolla gärna')); d.append(o); }

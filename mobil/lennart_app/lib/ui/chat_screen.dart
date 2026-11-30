@@ -18,6 +18,7 @@ import '../core/prefs.dart';
 import '../core/tokenizer.dart';
 import 'ascii.dart';
 import 'glass.dart';
+import 'markdown.dart';
 import 'sheets.dart';
 import 'theme.dart';
 
@@ -863,7 +864,7 @@ class _ToolCall extends StatelessWidget {
             if (fore.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
-                child: Text(fore, style: TextStyle(color: c.text, fontSize: 15, height: 1.45)),
+                child: MarkdownText(text: fore, style: TextStyle(color: c.text, fontSize: 15, height: 1.45)),
               ),
             Row(
               children: [
@@ -1076,17 +1077,10 @@ class _Answer extends StatelessWidget {
     if (message.text.isNotEmpty) {
       body = message.reveal
           ? _Reveal(text: message.text, style: style, onDone: onRevealed, onGrow: onGrow)
-          : Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(text: message.text, style: style),
-                  if (live)
-                    WidgetSpan(
-                      alignment: PlaceholderAlignment.middle,
-                      child: DecodingTail(color: accent),
-                    ),
-                ],
-              ),
+          : MarkdownText(
+              text: message.text,
+              style: style,
+              svans: live ? DecodingTail(color: accent) : null,
             );
     } else if (live && !thinking) {
       body = Row(
@@ -1293,7 +1287,11 @@ class _ThinkingBlockState extends State<_ThinkingBlock> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         if (resonemang != null)
-                          Text(resonemang.trim().isEmpty ? '…' : resonemang.trim(), style: TextStyle(color: c.muted, fontSize: 13.5, height: 1.45)),
+                          MarkdownText(
+                            text: resonemang.trim().isEmpty ? '…' : resonemang.trim(),
+                            style: TextStyle(color: c.muted, fontSize: 13.5, height: 1.45),
+                            kompakt: true,
+                          ),
                         if (resonemang == null && plus) ..._segments(context, m),
                         if (resonemang == null && !plus)
                           for (var i = 0; i < n; i++)
@@ -1316,9 +1314,10 @@ class _ThinkingBlockState extends State<_ThinkingBlock> {
                                     ),
                                   ),
                                   const SizedBox(height: 2),
-                                  Text(
-                                    m.drafts[i].text.trim().isEmpty ? '…' : m.drafts[i].text.trim(),
+                                  MarkdownText(
+                                    text: m.drafts[i].text.trim().isEmpty ? '…' : m.drafts[i].text.trim(),
                                     style: TextStyle(color: c.muted, fontSize: 13.5, height: 1.4),
+                                    kompakt: true,
                                   ),
                                 ],
                               ),
@@ -1424,18 +1423,7 @@ class _RevealState extends State<_Reveal> with SingleTickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) {
-    final n = (widget.text.length * Curves.easeOut.transform(_c.value)).round();
-    return Text.rich(
-      TextSpan(
-        children: [
-          TextSpan(text: widget.text.substring(0, n), style: widget.style),
-          TextSpan(
-            text: widget.text.substring(n),
-            style: widget.style.copyWith(color: Colors.transparent),
-          ),
-        ],
-      ),
-    );
+    return MarkdownText(text: widget.text, style: widget.style, andel: Curves.easeOut.transform(_c.value));
   }
 }
 
