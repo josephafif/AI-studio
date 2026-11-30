@@ -317,8 +317,10 @@ const start = (async () => {
 })();
 start.catch((e) => postMessage({ type: 'startfel', message: String((e && e.message) || e) }));
 
+/* Adresser i WebAssembly är 32 bitar utan tecken, men kommer till JavaScript som tal med tecken: över 2 GB
+ * (stora modeller som Lennart 5.x) blir de negativa utan >>> 0. */
 function allokera(n) {
-  const p = x.malloc(n);
+  const p = x.malloc(n) >>> 0;
   if (!p) throw new Error('Webbläsaren har inte tillräckligt med minne för modellen');
   return p;
 }
@@ -340,7 +342,7 @@ self.lm = {
   vocab: () => vocab,
   reset: () => x.lm_reset(h),
   rewind: (p) => x.lm_rewind(h, p),
-  logits: () => new Float32Array(mem(), x.lm_logits(h), vocab),
+  logits: () => new Float32Array(mem(), x.lm_logits(h) >>> 0, vocab),
   eval: (t) => { tokens(t); return x.lm_eval(h, buf, t.length); },
   evalAll: (t) => {
     tokens(t);
