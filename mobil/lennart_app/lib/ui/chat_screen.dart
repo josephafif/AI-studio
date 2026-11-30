@@ -1458,53 +1458,40 @@ class _HistoryDrawerState extends State<_HistoryDrawer> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(18, 18, 18, 12),
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
             child: Row(
               children: [
-                ModelIcon(size: 34, color: widget.catalog.latest.color, label: 'L'),
-                const SizedBox(width: 12),
+                ModelIcon(size: 28, color: widget.catalog.latest.color, label: 'L'),
+                const SizedBox(width: 10),
                 Text(
                   'Lennart',
-                  style: serif.copyWith(color: c.text, fontSize: 24, fontWeight: FontWeight.w600),
+                  style: serif.copyWith(color: c.text, fontSize: 21, fontWeight: FontWeight.w600),
                 ),
               ],
             ),
           ),
-          ListTile(
-            leading: Icon(Icons.edit_square, color: c.text, size: 22),
-            title: Text(
-              'Nytt samtal',
-              style: TextStyle(color: c.text, fontWeight: FontWeight.w600),
-            ),
-            onTap: widget.onNew,
-          ),
-          ListTile(
-            leading: Icon(Icons.groups_2_outlined, color: c.text, size: 22),
-            title: Text(
-              'Samhälle',
-              style: TextStyle(color: c.text, fontWeight: FontWeight.w600),
-            ),
-            subtitle: Text('AI-agenter som pratar med varandra', style: TextStyle(color: c.muted, fontSize: 12)),
-            onTap: widget.onSamhalle,
-          ),
+          _MenyRad(ikon: Icons.edit_square, text: 'Nytt samtal', onTap: widget.onNew),
+          _MenyRad(ikon: Icons.groups_2_outlined, text: 'Samhälle', tips: 'AI-agenter som pratar med varandra', onTap: widget.onSamhalle),
           Padding(
-            padding: const EdgeInsets.fromLTRB(18, 14, 18, 6),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
             child: Text(
               'Senaste',
-              style: TextStyle(color: c.muted, fontSize: 13, fontWeight: FontWeight.w600),
+              style: TextStyle(color: c.muted, fontSize: 12.5, fontWeight: FontWeight.w600),
             ),
           ),
           Expanded(
             child: items.isEmpty
                 ? Padding(
-                    padding: const EdgeInsets.all(18),
+                    padding: const EdgeInsets.all(16),
                     child: Text('Dina samtal sparas här.', style: Theme.of(context).textTheme.bodySmall),
                   )
                 : ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
                     itemCount: items.length,
                     itemBuilder: (_, i) {
                       final conv = items[i];
                       final m = widget.catalog.models.where((x) => x.id == conv.modelId).firstOrNull;
+                      final vald = conv.id == widget.currentId;
                       return Dismissible(
                         key: ValueKey(conv.id),
                         direction: DismissDirection.endToStart,
@@ -1515,40 +1502,61 @@ class _HistoryDrawerState extends State<_HistoryDrawer> {
                           child: const Icon(Icons.delete_outline_rounded, color: Palette.danger),
                         ),
                         onDismissed: (_) => setState(() => widget.store.delete(conv)),
-                        child: ListTile(
-                          dense: true,
-                          selected: conv.id == widget.currentId,
-                          selectedTileColor: c.bubble,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                          trailing: widget.docked
-                              ? IconButton(
-                                  tooltip: 'Ta bort samtalet',
-                                  icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.muted),
-                                  onPressed: () => setState(() => widget.store.delete(conv)),
-                                )
-                              : null,
-                          title: Text(
-                            conv.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: c.text, fontSize: 15),
+                        child: Material(
+                          color: vald ? c.bubble : Colors.transparent,
+                          borderRadius: BorderRadius.circular(10),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () => widget.onOpen(conv),
+                            child: Padding(
+                              padding: EdgeInsets.fromLTRB(10, 7, widget.docked ? 2 : 10, 7),
+                              child: Row(
+                                children: [
+                                  // Modellens märke i stället för en egen textrad: samma information på halva höjden.
+                                  Tooltip(
+                                    message: m?.name ?? conv.modelId,
+                                    child: ModelIcon(size: 20, color: m?.color ?? c.muted, label: m?.badge ?? '?'),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      conv.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(color: c.text, fontSize: 14.5, fontWeight: vald ? FontWeight.w600 : FontWeight.w400),
+                                    ),
+                                  ),
+                                  if (widget.docked)
+                                    IconButton(
+                                      tooltip: 'Ta bort samtalet',
+                                      visualDensity: VisualDensity.compact,
+                                      icon: Icon(Icons.delete_outline_rounded, size: 17, color: c.muted),
+                                      onPressed: () => setState(() => widget.store.delete(conv)),
+                                    ),
+                                ],
+                              ),
+                            ),
                           ),
-                          subtitle: Text(m?.name ?? conv.modelId, style: TextStyle(color: c.muted, fontSize: 12)),
-                          onTap: () => widget.onOpen(conv),
                         ),
                       );
                     },
                   ),
           ),
+          Divider(color: c.stroke, height: 1),
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 0, 8, 4),
-            child: AppearancePicker(compact: widget.docked),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 4, 18, 14),
-            child: Text(
-              Catalog.isDesktop ? 'Allt körs lokalt på datorn.' : 'Allt körs lokalt på telefonen.',
-              style: Theme.of(context).textTheme.bodySmall,
+            padding: const EdgeInsets.fromLTRB(16, 4, 8, 6),
+            child: Row(
+              children: [
+                Icon(Icons.lock_outline_rounded, size: 14, color: c.muted),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    Catalog.isDesktop ? 'Körs lokalt på datorn' : 'Körs lokalt på telefonen',
+                    style: TextStyle(color: c.muted, fontSize: 12),
+                  ),
+                ),
+                const AppearancePicker(compact: true, utanEtikett: true),
+              ],
             ),
           ),
         ],
@@ -1556,5 +1564,36 @@ class _HistoryDrawerState extends State<_HistoryDrawer> {
     );
     if (widget.docked) return Material(color: c.surface, child: content);
     return Drawer(backgroundColor: c.surface, child: content);
+  }
+}
+
+/// En tät rad i sidomenyn (Nytt samtal, Samhälle).
+class _MenyRad extends StatelessWidget {
+  final IconData ikon;
+  final String text;
+  final String? tips;
+  final VoidCallback onTap;
+  const _MenyRad({required this.ikon, required this.text, this.tips, required this.onTap});
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    final rad = InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+        child: Row(
+          children: [
+            Icon(ikon, color: c.text, size: 20),
+            const SizedBox(width: 12),
+            Text(text, style: TextStyle(color: c.text, fontSize: 15, fontWeight: FontWeight.w600)),
+          ],
+        ),
+      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      child: tips == null ? rad : Tooltip(message: tips!, child: rad),
+    );
   }
 }

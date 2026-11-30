@@ -115,14 +115,17 @@ Future<ModelPick?> pickModel(
     (ctx) => StatefulBuilder(
       builder: (ctx, setState) {
         final c = ctx.c;
+        // Kompakt: en tät rad per modell, tänkandet som en rad med fyra knappar (beskrivningen av den valda under).
         final modelRows = [
           _section(ctx, 'Modell'),
           for (final m in models.reversed)
             _Row(
-              leading: ModelIcon(size: 36, color: m.color, label: m.badge),
+              tat: true,
+              leading: ModelIcon(size: 28, color: m.color, label: m.badge),
               title: m.name,
+              meta: m.paramsLabel,
               badge: m == models.last ? 'nyast' : null,
-              subtitle: '${m.paramsLabel} parametrar · ${m.description}',
+              subtitle: m.description,
               selected: m.id == currentId,
               onTap: () => Navigator.pop(ctx, PickModel(m)),
             ),
@@ -139,49 +142,89 @@ Future<ModelPick?> pickModel(
               };
         final effortRows = [
           _section(ctx, 'Tänkande'),
-          for (final e in Effort.values)
-            _Row(
-              leading: _EffortBars(level: e.index, color: c.accent),
-              title: e.label,
-              subtitle: beskrivning(e),
-              selected: e == current,
-              onTap: () {
-                setState(() => current = e);
-                onEffort(e);
-              },
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Row(
+              children: [
+                for (final e in Effort.values)
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      child: _EffortKnapp(
+                        effort: e,
+                        selected: e == current,
+                        onTap: () {
+                          setState(() => current = e);
+                          onEffort(e);
+                        },
+                      ),
+                    ),
+                  ),
+              ],
             ),
-          Divider(color: c.stroke, height: 20, indent: 14, endIndent: 14),
-          _Row(
-            leading: Icon(Icons.add_rounded, color: c.text),
-            title: 'Lägg till modell från fil',
-            subtitle: 'Ett .lennart-paket – eller alla delar av ett delat paket på en gång',
-            onTap: () => Navigator.pop(ctx, PickImport()),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 150),
+              child: Text(
+                beskrivning(current),
+                key: ValueKey(current),
+                maxLines: 2,
+                style: TextStyle(color: c.muted, fontSize: 12.5),
+              ),
+            ),
           ),
         ];
-        // Datorn: modeller till vänster, tänkande till höger. Telefonen: under varandra.
-        final body = _isWide(ctx)
-            ? IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: modelRows),
-                    ),
-                    Container(width: 1, margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 14), color: c.stroke),
-                    Expanded(
-                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: effortRows),
-                    ),
-                  ],
+        final importRow = Padding(
+          padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
+          child: TextButton.icon(
+            onPressed: () => Navigator.pop(ctx, PickImport()),
+            style: TextButton.styleFrom(foregroundColor: c.text, visualDensity: VisualDensity.compact),
+            icon: const Icon(Icons.add_rounded, size: 20),
+            label: const Text('Lägg till modell från fil', style: TextStyle(fontWeight: FontWeight.w600)),
+          ),
+        );
+        final hojd = MediaQuery.of(ctx).size.height;
+        // Datorn: modeller till vänster, tänkande till höger. Telefonen: modellerna rullar, tänkandet står kvar under.
+        if (_isWide(ctx)) {
+          return _sheet(
+            ctx,
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: hojd * 0.82),
+                child: IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: SingleChildScrollView(
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: modelRows),
+                        ),
+                      ),
+                      Container(width: 1, margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 14), color: c.stroke),
+                      Expanded(
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [...effortRows, const Spacer(), importRow]),
+                      ),
+                    ],
+                  ),
                 ),
-              )
-            : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [...modelRows, ...effortRows]);
+              ),
+            ],
+          );
+        }
         return _sheet(
           ctx,
           children: [
             ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.82),
-              child: SingleChildScrollView(child: body),
+              constraints: BoxConstraints(maxHeight: hojd * 0.5),
+              child: SingleChildScrollView(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: modelRows),
+              ),
             ),
+            Divider(color: c.stroke, height: 12, indent: 14, endIndent: 14),
+            ...effortRows,
+            importRow,
           ],
         );
       },
@@ -189,24 +232,63 @@ Future<ModelPick?> pickModel(
   );
 }
 
+/// En av fyra knappar för tänkandet: staplar och namn.
+class _EffortKnapp extends StatelessWidget {
+  final Effort effort;
+  final bool selected;
+  final VoidCallback onTap;
+  const _EffortKnapp({required this.effort, required this.selected, required this.onTap});
+  @override
+  Widget build(BuildContext context) {
+    final c = context.c;
+    return Material(
+      color: selected ? c.accent.withValues(alpha: 0.14) : c.bubble.withValues(alpha: 0.6),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: selected ? c.accent.withValues(alpha: 0.7) : Colors.transparent),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 7),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _EffortBars(level: effort.index, color: c.accent, liten: true),
+              const SizedBox(height: 3),
+              Text(
+                effort.label,
+                maxLines: 1,
+                style: TextStyle(color: selected ? c.text : c.muted, fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Tre staplar som visar hur mycket modellen tänker.
 class _EffortBars extends StatelessWidget {
   final int level;
   final Color color;
-  const _EffortBars({required this.level, required this.color});
+  final bool liten;
+  const _EffortBars({required this.level, required this.color, this.liten = false});
   @override
   Widget build(BuildContext context) => SizedBox(
-    width: 36,
-    height: 36,
+    width: liten ? 26 : 36,
+    height: liten ? 18 : 36,
     child: Row(
       mainAxisAlignment: MainAxisAlignment.center,
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         for (var i = 0; i < 4; i++)
           Container(
-            width: 4.5,
-            height: 7.0 + i * 5,
-            margin: const EdgeInsets.symmetric(horizontal: 1.3, vertical: 7),
+            width: liten ? 3.5 : 4.5,
+            height: liten ? 5.0 + i * 4 : 7.0 + i * 5,
+            margin: EdgeInsets.symmetric(horizontal: liten ? 1.1 : 1.3, vertical: liten ? 0 : 7),
             decoration: BoxDecoration(color: i <= level ? color : context.c.stroke, borderRadius: BorderRadius.circular(2)),
           ),
       ],
@@ -217,10 +299,19 @@ class _EffortBars extends StatelessWidget {
 class _Row extends StatelessWidget {
   final Widget leading;
   final String title;
-  final String? subtitle, badge;
-  final bool selected;
+  final String? subtitle, badge, meta;
+  final bool selected, tat;
   final VoidCallback onTap;
-  const _Row({required this.leading, required this.title, this.subtitle, this.badge, this.selected = false, required this.onTap});
+  const _Row({
+    required this.leading,
+    required this.title,
+    this.subtitle,
+    this.badge,
+    this.meta,
+    this.selected = false,
+    this.tat = false,
+    required this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -229,11 +320,11 @@ class _Row extends StatelessWidget {
       borderRadius: BorderRadius.circular(16),
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: tat ? 5 : 9),
         child: Row(
           children: [
-            SizedBox(width: 40, child: Center(child: leading)),
-            const SizedBox(width: 12),
+            SizedBox(width: tat ? 32 : 40, child: Center(child: leading)),
+            SizedBox(width: tat ? 10 : 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -243,9 +334,13 @@ class _Row extends StatelessWidget {
                       Flexible(
                         child: Text(
                           title,
-                          style: TextStyle(color: c.text, fontSize: 15.5, fontWeight: FontWeight.w600),
+                          style: TextStyle(color: c.text, fontSize: tat ? 15 : 15.5, fontWeight: FontWeight.w600),
                         ),
                       ),
+                      if (meta != null) ...[
+                        const SizedBox(width: 6),
+                        Text(meta!, style: TextStyle(color: c.muted, fontSize: 12)),
+                      ],
                       if (badge != null) ...[
                         const SizedBox(width: 8),
                         Container(
@@ -264,7 +359,7 @@ class _Row extends StatelessWidget {
                       subtitle!,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: c.muted, fontSize: 12.5),
+                      style: TextStyle(color: c.muted, fontSize: tat ? 12 : 12.5),
                     ),
                 ],
               ),
@@ -532,19 +627,23 @@ Widget _slider(BuildContext ctx, String label, String value, String hint, Widget
 /// System / Ljust / Mörkt.
 class AppearancePicker extends StatelessWidget {
   final bool compact; // smal sidopanel: bara ikoner
-  const AppearancePicker({super.key, this.compact = false});
+  final bool utanEtikett; // bara de tre knapparna (i en rad med annat)
+  const AppearancePicker({super.key, this.compact = false, this.utanEtikett = false});
   @override
   Widget build(BuildContext context) {
     if (compact) {
       return ValueListenableBuilder<ThemeMode>(
         valueListenable: appearance,
         builder: (ctx, mode, _) => Row(
+          mainAxisSize: utanEtikett ? MainAxisSize.min : MainAxisSize.max,
           children: [
-            Text(
-              'Utseende',
-              style: TextStyle(fontWeight: FontWeight.w600, color: ctx.c.text, fontSize: 13),
-            ),
-            const Spacer(),
+            if (!utanEtikett) ...[
+              Text(
+                'Utseende',
+                style: TextStyle(fontWeight: FontWeight.w600, color: ctx.c.text, fontSize: 13),
+              ),
+              const Spacer(),
+            ],
             for (final (m, icon, tip) in [
               (ThemeMode.system, Icons.brightness_auto_rounded, 'Som systemet'),
               (ThemeMode.light, Icons.light_mode_rounded, 'Ljust'),

@@ -363,4 +363,54 @@ void main() {
       debugDisableShadows = true;
     }, skip: !enabled);
   }
+
+  // Menyerna med alla modeller installerade: modellväljaren och sidomenyn.
+  testWidgets('telefon menyer', (tester) async {
+    debugDisableShadows = false;
+    await _loadFonts();
+    tester.view.physicalSize = const Size(412 * 2.5, 900 * 2.5);
+    tester.view.devicePixelRatio = 2.5;
+    ModelInfo m(String id, String name, int params, double hue, String beskrivning, {bool tanker = false}) => ModelInfo.fromJson({
+          'id': id, 'name': name, 'description': beskrivning, 'params': params, 'steps': 0, 'context': 2048, 'vocab': 128000,
+          'quant': 'int8-g64', 'temperature': 0.3, 'max_tokens': 300, 'top_k': 40, 'hue': hue, if (tanker) 'tanker': true,
+        });
+    final catalog = Catalog.preview([
+      m('lennart', 'Lennart', 995544, 152, 'Svensk AI-assistent'),
+      m('lennart-2', 'Lennart 2', 8130624, 192, 'Svensk AI-assistent'),
+      m('lennart-3-1', 'Lennart 3.1', 298407936, 260, 'Svensk AI-assistent'),
+      m('lennart-3-4', 'Lennart 3.4', 298407936, 300, 'Svensk AI-assistent, lästränad'),
+      m('lennart-5-0', 'Lennart 5.0', 2569272320, 330, 'Bygger på LFM2.5-2.6B, ocensurerad. Resonerar innan den svarar.', tanker: true),
+      m('lennart-5-1', 'Lennart 5.1', 1728801536, 205, 'Bygger på LFM3-1.7B, ocensurerad. Resonerar innan den svarar.', tanker: true),
+    ]);
+    final store = ChatStore();
+    var k = 0;
+    for (final t in ['Hur skapar jag ett starkt lösenord?', 'Sammanfatta artikeln om bryggor', 'Vad är fotosyntes?', 'Skriv en dikt om vintern']) {
+      store.items.add(Conversation('${k++}', t, k.isEven ? 'lennart-5-1' : 'lennart-3-4', DateTime(2026, 11, 30), []));
+    }
+    await tester.pumpWidget(MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: buildTheme(Brightness.dark),
+      home: ChatScreen(catalog: catalog, store: store, engine: _FakeEngine()),
+    ));
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await tester.tap(find.byIcon(Icons.keyboard_arrow_down_rounded));
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await expectLater(find.byType(MaterialApp), matchesGoldenFile('preview/m-modeller.png'));
+    await tester.tapAt(const Offset(200, 40));
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    final s = tester.state<ScaffoldState>(find.byType(Scaffold).first);
+    s.openDrawer();
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await expectLater(find.byType(MaterialApp), matchesGoldenFile('preview/m-sidomeny.png'));
+    await tester.pump(const Duration(seconds: 1));
+    debugDisableShadows = true;
+  }, skip: !enabled);
 }

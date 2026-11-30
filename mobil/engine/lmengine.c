@@ -33,6 +33,13 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define LM_X86 1
+#endif
 #define ALIGN 64
 
 typedef struct {
@@ -279,9 +286,101 @@ static void layernorm(float *o, const float *x, const float *w, const float *b, 
     for (int i = 0; i < d; i++) o[i] = (x[i] - mean) * inv * w[i] + b[i];
 }
 
+/* ---- Generering (ett token i taget) med heltalsprickprodukter.
+ * Indatan kvantiseras till int8 med en skala per 32 värden (som llama.cpp:s Q8_0), och varje rad blir en
+ * summa av int8·int8-produkter. På arm64 med dotprod (alla telefoner sedan ~2019, t.ex. Snapdragon 8 Elite)
+ * gör sdot 16 multiplikationer per instruktion i stället för 4 flyttal med omvandling – det var
+ * flaskhalsen, inte minnet. Bara för kvantläge 2 (int8 med en skala per 64 vikter). */
+#define XG 32
+static int lm_snabb = 1;
+EXPORT void lm_set_snabb(int on) { lm_snabb = on; }
+
+static void kvantisera_x(const float *x, int cols, int8_t *xq, float *xs) {
+    for (int j = 0; j < cols / XG; j++) {
+        const float *xg = x + (size_t)j * XG;
+        float mx = 0;
+        for (int k = 0; k < XG; k++) mx = fmaxf(mx, fabsf(xg[k]));
+        const float inv = mx > 0 ? 127.0f / mx : 0.0f;
+        xs[j] = mx / 127.0f;
+        for (int k = 0; k < XG; k++) xq[(size_t)j * XG + k] = (int8_t)lrintf(xg[k] * inv);
+    }
+}
+
+/* Σ_j sc[j/gpx]·xs[j]·(q_j · xq_j) för en rad: nx grupper om 32, gpx = 64/32 x-grupper per viktskala. */
+static float rad_i8(const int8_t *q, const float *sc, int gpx, const int8_t *xq, const float *xs, int nx) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    float32x4_t acc = vdupq_n_f32(0);
+    for (int j = 0; j < nx; j++) {
+        const int8_t *a = q + (size_t)j * XG, *b = xq + (size_t)j * XG;
+        int32x4_t t = vdotq_s32(vdupq_n_s32(0), vld1q_s8(a), vld1q_s8(b));
+        t = vdotq_s32(t, vld1q_s8(a + 16), vld1q_s8(b + 16));
+        acc = vfmaq_n_f32(acc, vcvtq_f32_s32(t), sc[j / gpx] * xs[j]);
+    }
+    return vaddvq_f32(acc);
+#else
+    float acc = 0;
+    for (int j = 0; j < nx; j++) {
+        const int8_t *a = q + (size_t)j * XG, *b = xq + (size_t)j * XG;
+        int32_t t = 0;
+        for (int k = 0; k < XG; k++) t += (int32_t)a[k] * b[k];
+        acc += (float)t * (sc[j / gpx] * xs[j]);
+    }
+    return acc;
+#endif
+}
+
+#ifdef LM_X86
+/* Samma sak med AVX2 (väljs när processorn har det; Windows-bygget är x86-64-v2 i grunden). */
+__attribute__((target("avx2,fma")))
+static float rad_i8_avx2(const int8_t *q, const float *sc, int gpx, const int8_t *xq, const float *xs, int nx) {
+    __m256 acc = _mm256_setzero_ps();
+    const __m256i ett = _mm256_set1_epi16(1);
+    for (int j = 0; j < nx; j++) {
+        const __m256i a = _mm256_loadu_si256((const __m256i *)(q + (size_t)j * XG));
+        const __m256i b = _mm256_loadu_si256((const __m256i *)(xq + (size_t)j * XG));
+        const __m256i p = _mm256_maddubs_epi16(_mm256_sign_epi8(a, a), _mm256_sign_epi8(b, a));
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(p, ett)), _mm256_set1_ps(sc[j / gpx] * xs[j]), acc);
+    }
+    __m128 l = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    l = _mm_hadd_ps(l, l);
+    l = _mm_hadd_ps(l, l);
+    return _mm_cvtss_f32(l);
+}
+static int har_avx2 = -1;
+#endif
+
+/* n rader in: varje viktrad läses en gång (den stannar i L1) och multipliceras med alla n kvantiserade rader. */
+static int matmul_i8(float *out, const float *in, int n, const Mat *W, const float *bias) {
+    const int rows = W->rows, cols = W->cols, gs = W->gs;
+    if (!lm_snabb || gs % XG || cols % gs) return 0;
+    const int nx = cols / XG, gpx = gs / XG, ng = cols / gs;
+    int8_t *xq = malloc((size_t)n * cols);
+    float *xs = malloc((size_t)n * nx * sizeof(float));
+    for (int i = 0; i < n; i++) kvantisera_x(in + (size_t)i * cols, cols, xq + (size_t)i * cols, xs + (size_t)i * nx);
+    float (*rad)(const int8_t *, const float *, int, const int8_t *, const float *, int) = rad_i8;
+#ifdef LM_X86
+    if (har_avx2 < 0) {
+        __builtin_cpu_init();
+        har_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    }
+    if (har_avx2) rad = rad_i8_avx2;
+#endif
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < rows; r++) {
+        const int8_t *q = W->q + (size_t)r * cols;
+        const float *sc = W->scale + (size_t)r * ng, b = bias ? bias[r] : 0.0f;
+        for (int i = 0; i < n; i++)
+            out[(size_t)i * rows + r] = rad(q, sc, gpx, xq + (size_t)i * cols, xs + (size_t)i * nx, nx) + b;
+    }
+    free(xq);
+    free(xs);
+    return 1;
+}
+
 /* out[i][r] = in[i] · W[r] (+ bias[r]) för n rader in, parallellt över W:s rader. */
 static void matmul(float *out, const float *in, int n, const Mat *W, const float *bias) {
     const int rows = W->rows, cols = W->cols;
+    if (W->quant && W->gs && matmul_i8(out, in, n, W, bias)) return;
     #pragma omp parallel
     {
         float *wrow = malloc(cols * sizeof(float));

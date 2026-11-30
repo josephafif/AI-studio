@@ -63,6 +63,69 @@ class Vikter:
         return n
 
 
+# GGUF (llama.cpp) → Hugging Face-namn. Per lager: blk.<i>.<gguf> ↔ model.layers.<i>.<hf>.weight
+GGUF_LAGER = {
+    "operator_norm": "attn_norm", "ffn_norm": "ffn_norm", "post_operator_norm": "post_attention_norm", "post_ffn_norm": "post_ffw_norm",
+    "self_attn.q_proj": "attn_q", "self_attn.k_proj": "attn_k", "self_attn.v_proj": "attn_v",
+    "self_attn.o_proj": "attn_output", "self_attn.out_proj": "attn_output",
+    "self_attn.q_norm": "attn_q_norm", "self_attn.k_norm": "attn_k_norm",
+    "self_attn.q_layernorm": "attn_q_norm", "self_attn.k_layernorm": "attn_k_norm", "self_attn.gate_proj": "attn_gate",
+    "conv.in_proj": "shortconv.in_proj", "conv.conv": "shortconv.conv", "conv.out_proj": "shortconv.out_proj",
+    "feed_forward.w1": "ffn_gate", "feed_forward.w3": "ffn_up", "feed_forward.w2": "ffn_down",
+}
+GGUF_TOPP = {"model.embed_tokens.weight": "token_embd.weight", "model.embedding_norm.weight": "output_norm.weight"}
+
+
+class GgufVikter:
+    """Läser vikterna ur en GGUF-fil (llama.cpp) med samma gränssnitt som [Vikter]: kvantiserade matriser
+    (Q8_0, Q6_K, Q4_K …) packas upp till float32 en i taget och får Hugging Face-namn och -form."""
+
+    def __init__(self, fil: Path, lfm3: bool):
+        import gguf  # pip install gguf
+
+        self._gguf = gguf
+        self._t = {t.name: t for t in gguf.GGUFReader(str(fil)).tensors}
+        self._var = {}
+        for hf, gn in GGUF_TOPP.items():
+            if gn in self._t:
+                self._var[hf] = gn
+        i = 0
+        while any(n.startswith(f"blk.{i}.") for n in self._t):
+            for hf, gn in GGUF_LAGER.items():
+                if f"blk.{i}.{gn}.weight" in self._t:
+                    namn = hf
+                    if gn in ("attn_output", "attn_q_norm", "attn_k_norm"):  # LFM2 och LFM3 har olika namn här
+                        namn = {"attn_output": "self_attn.o_proj", "attn_q_norm": "self_attn.q_norm", "attn_k_norm": "self_attn.k_norm"}[gn] if lfm3 else \
+                            {"attn_output": "self_attn.out_proj", "attn_q_norm": "self_attn.q_layernorm", "attn_k_norm": "self_attn.k_layernorm"}[gn]
+                    self._var[f"model.layers.{i}.{namn}.weight"] = f"blk.{i}.{gn}.weight"
+            i += 1
+        okanda = set(self._t) - set(self._var.values()) - {"rope_freqs.weight"}
+        if okanda:
+            raise SystemExit(f"Okända vikter i GGUF-filen: {sorted(okanda)[:8]}")
+
+    def __getitem__(self, k: str):
+        import torch
+
+        t = self._t[self._var[k]]
+        a = self._gguf.quants.dequantize(t.data, t.tensor_type)
+        return torch.from_numpy(a.astype("float32").reshape([int(x) for x in reversed(t.shape)]).copy())
+
+    def form(self, k: str) -> list[int]:
+        return [int(x) for x in reversed(self._t[self._var[k]].shape)]
+
+    def antal(self) -> int:
+        n = 0
+        for k in self._var:
+            p = 1
+            for x in self.form(k):
+                p *= x
+            n += p
+        return n
+
+    def keys(self):
+        return self._var.keys()
+
+
 def dela_paket(paket: Path, delar: int) -> list[Path]:
     """Delar ett paket i [delar] lika stora bitar: <id>.del<k>av<n>.lennart (appen sätter ihop dem)."""
     storlek = paket.stat().st_size
@@ -160,13 +223,15 @@ def main() -> int:
     ap.add_argument("--bas", default=None, help="grundmodellen som källan i sin tur bygger på (t.ex. LiquidAI/LFM2.5-2.6B)")
     ap.add_argument("--max-tokens", type=int, default=300)
     ap.add_argument("--delar", type=int, default=1, help="dela paketet i så många filer (t.ex. för GitHubs gräns på 2 GiB per fil)")
+    ap.add_argument("--gguf", type=Path, default=None,
+                    help="läs vikterna ur en GGUF-fil (llama.cpp) i stället för safetensors; config.json, tokenizer.json och LICENSE tas från src")
     a = ap.parse_args()
 
     cfg = json.loads((a.src / "config.json").read_text())
     if cfg.get("model_type") not in ("lfm2", "lfm3"):
         raise SystemExit("Inte en LFM2- eller LFM3-modell")
     lfm3 = cfg["model_type"] == "lfm3"
-    sd = Vikter(a.src)
+    sd = GgufVikter(a.gguf, lfm3) if a.gguf else Vikter(a.src)
     d, layers, heads, kv = cfg["hidden_size"], cfg["num_hidden_layers"], cfg["num_attention_heads"], cfg["num_key_value_heads"]
     vocab, L = cfg["vocab_size"], cfg["conv_L_cache"]
     typer = cfg["layer_types"]
