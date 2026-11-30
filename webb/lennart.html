@@ -145,6 +145,9 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: r
 .utkast h4 { font: 700 14.5px var(--mono); color: var(--muted); margin: 12px 0 4px; }
 .utkast h4.vald { color: var(--acc); }
 .utkast h5 { font: 700 13px var(--sans); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 16px 0 0; }
+.resonemang { color: var(--muted); font-size: 15px; line-height: 1.5; }
+.resonemang > * { margin: 0; } .resonemang > * + * { margin-top: 8px; }
+.resonemang code { font-family: var(--mono); font-size: .88em; background: var(--bubble); border-radius: 4px; padding: 1px 4px; }
 .utkast p { margin: 0; color: var(--muted); font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .anrop { margin: 14px 0 6px; }
@@ -7021,11 +7024,14 @@ function notis(text, ms = 4200) {
   clearTimeout(notis.t); notis.t = setTimeout(() => { n.hidden = true; }, ms);
 }
 const NIVAER = [
-  { id: 'snabb', namn: 'Snabb', besk: 'Svarar direkt med första utkastet', drafts: 1, plus: false },
-  { id: 'medel', namn: 'Medel', besk: 'Skriver 3 utkast och väljer det bästa', drafts: 3, plus: false },
-  { id: 'djup', namn: 'Djup', besk: 'Skriver upp till 6 utkast, sållar bort svaga tidigt', drafts: 6, plus: false },
-  { id: 'djupPlus', namn: 'Djup+', besk: 'Bygger svaret mening för mening ur upp till 20 utkast', drafts: 20, plus: true },
+  { id: 'snabb', namn: 'Snabb', besk: 'Svarar direkt med första utkastet', drafts: 1, plus: false, budget: 0, beskR: 'Svarar direkt, utan att resonera först' },
+  { id: 'medel', namn: 'Medel', besk: 'Skriver 3 utkast och väljer det bästa', drafts: 3, plus: false, budget: 256, beskR: 'Resonerar en stund innan svaret' },
+  { id: 'djup', namn: 'Djup', besk: 'Skriver upp till 6 utkast, sållar bort svaga tidigt', drafts: 6, plus: false, budget: 512, beskR: 'Resonerar längre innan svaret' },
+  { id: 'djupPlus', namn: 'Djup+', besk: 'Bygger svaret mening för mening ur upp till 20 utkast', drafts: 20, plus: true, budget: 1024,
+    beskR: 'Resonerar så länge det behövs (upp till 1 024 tokens)' },
 ];
+/* Resonerande modeller (Lennart 5.0 och 5.1) tänker i ord före svaret i stället för att skriva utkast. */
+const resonerar = (entry) => !!(entry && entry.tanker);
 const VISAS = { klocka: 'Klocka', dagar_till: 'Dagar kvar', kalender: 'Kalender', helgdagar: 'Röda dagar', raknare: 'Räknare', omvandla: 'Enheter',
   slumpa: 'Slump', losenord: 'Lösenord', att_gora: 'Listor', textinfo: 'Textinfo', anteckna: 'Anteckning', lista_mapp: 'Filer', las_fil: 'Läste filen', sok_i_filer: 'Sökning' };
 const BESKRIV = { anteckna: 'Sparar en anteckning (med datum) i webbläsaren.', att_gora: 'Att-göra-lista och inköpslista: lägga till, visa, bocka av och rensa.' };
@@ -7093,10 +7099,32 @@ async function lasPaketHuvud(f) {
   const entry = meta.entry || {};
   if (!/^[a-z0-9-]{1,60}$/.test(entry.id || '')) throw new Error(`${f.name} har ett ogiltigt modell-id`);
   entry.name = entry.name || entry.id;
+  const data = f.size - Math.ceil((12 + len) / 4096) * 4096;
+  if (entry.lmod_storlek && data !== entry.lmod_storlek) throw new Error(`${f.name} är ofullständig (${data} av ${entry.lmod_storlek} byte). Saknas en del?`);
+  if (data > 3.6e9) throw new Error(`${entry.name} är för stor för webbläsaren (högst cirka 3,6 GB). Använd appen.`);
   return entry;
 }
 
+/* Ett delat paket (t.ex. Lennart 5.0 i åtta delar) väljs som alla delar på en gång och läses som en fil. */
+function sattIhopDelar(filer) {
+  const ut = [], grupper = new Map();
+  for (const f of filer) {
+    const m = /^(.*)\.del(\d+)av(\d+)\.lennart$/i.exec(f.name);
+    if (!m) { ut.push(f); continue; }
+    const g = grupper.get(m[1]) || { n: +m[3], delar: [] };
+    g.delar[+m[2] - 1] = f; grupper.set(m[1], g);
+  }
+  for (const [namn, g] of grupper) {
+    const saknas = [];
+    for (let k = 0; k < g.n; k++) if (!g.delar[k]) saknas.push(k + 1);
+    if (saknas.length) { notis(`${namn}: del ${saknas.join(', ')} av ${g.n} saknas. Välj alla delar på en gång.`, 7000); continue; }
+    ut.push(new File(g.delar, `${namn}.lennart`));
+  }
+  return ut;
+}
+
 async function importera(lista) {
+  lista = sattIhopDelar([...lista]);
   for (const f of lista) {
     try {
       const entry = await lasPaketHuvud(f);
@@ -7250,13 +7278,17 @@ async function generera() {
   const modell = aktivModell(); const e = modell.entry;
   const niva = NIVAER.find((n) => n.id === pref.niva) || NIVAER[1];
   await laddaModell(modell.id);
-  const svar = lagg({ anv: false, text: '', drafts: [], niva: niva.id, generar: true, utkastNu: 0, antal: niva.drafts, mening: -1 });
+  const tankande = resonerar(e) && niva.id !== 'snabb';
+  const svar = lagg({ anv: false, text: '', drafts: [], niva: niva.id, generar: true, utkastNu: 0, antal: niva.drafts, mening: -1,
+    resonemang: tankande ? '' : null });
   renderLogg(true);
   const t0 = performance.now();
   await new Promise((ok) => {
     const f = (d) => {
       switch (d.type) {
-        case 'token': svar.text += d.text; break;
+        case 'token': svar.text = (svar.text + d.text).replace(/<\/?answer>/g, '').replace(/^\s+/, ''); break;
+        case 'tanke': svar.resonemang = (svar.resonemang || '') + d.text; break;
+        case 'tankeKlar': svar.tankeSek = d.seconds; svar.tankeTok = d.tokens; break;
         case 'draft': {
           while (svar.drafts.length <= d.i) svar.drafts.push({ text: '' });
           const u = svar.drafts[d.i]; u.text += d.text; u.seg = d.seg == null ? -1 : d.seg;
@@ -7282,7 +7314,7 @@ async function generera() {
     aktuellGen = { svar, f, ok, niva, e };
     uppdateraKnapp();
     arb.postMessage({ cmd: 'generate', id: nastaId++, turns: turer(), temperature: e.temperature ?? 0.7, maxTokens: e.max_tokens ?? 200,
-      topK: e.top_k ?? 40, drafts: niva.drafts, plus: niva.plus });
+      topK: e.top_k ?? 40, drafts: niva.drafts, plus: niva.plus, tanka: niva.id !== 'snabb', tankeBudget: niva.budget });
   });
 }
 
@@ -7386,7 +7418,8 @@ function byggMeddelande(m, sist) {
   }
   if (m.anv) { const d = E('div', 'anv'); d.append(E('div', null, m.text)); return d; }
   const d = E('div', 'svar');
-  if (m.drafts && (m.drafts.length || (m.generar && m.niva !== 'snabb'))) d.append(byggTank(m));
+  if (m.resonemang != null) d.append(byggResonemang(m));
+  else if (m.drafts && (m.drafts.length || (m.generar && m.niva !== 'snabb'))) d.append(byggTank(m));
   const visaText = m.text || (m.generar && m.niva === 'snabb');
   if (visaText) {
     const t = E('div', 'text' + (m.fel ? ' fel' : ''));
@@ -7405,6 +7438,26 @@ function byggMeddelande(m, sist) {
     d.append(meta);
   }
   return d;
+}
+
+/* Resonemanget hos Lennart 5.x: "Resonerar …" medan det pågår, sedan "Resonerade i 6 s". Tryck för att läsa det. */
+function byggResonemang(m) {
+  const t = E('div', 'tank' + (m.generar && m.tankeSek == null ? ' tanker' : '') + (m.oppen ? ' oppen' : ''));
+  const rad = E('button', 'tankrad'); rad.innerHTML = IKON.stjarna;
+  const rubrik = m.tankeSek == null ? 'Resonerar …' : `Resonerade i ${Math.max(1, Math.round(m.tankeSek))} s`;
+  rad.append(E('span', null, rubrik)); rad.insertAdjacentHTML('beforeend', IKON.pil);
+  rad.setAttribute('aria-expanded', String(!!m.oppen));
+  rad.onclick = () => { m.oppen = !m.oppen; renderLogg(); };
+  t.append(rad);
+  const text = (m.resonemang || '').trim();
+  if (m.generar && m.tankeSek == null && !m.oppen) {
+    const r = text.replace(/\s+/g, ' ');
+    t.append(E('div', 'live', r.length > 90 ? '…' + r.slice(-90) : r));
+  }
+  const lista = E('div', 'utkast resonemang');
+  md(text || '…', lista);
+  t.append(lista);
+  return t;
 }
 
 function byggTank(m) {
@@ -7479,7 +7532,7 @@ function oppnaModellval() {
     const b = E('button', 'val'); b.setAttribute('role', 'menuitemradio'); b.setAttribute('aria-checked', String(n.id === pref.niva));
     const st = E('span', 'staplar');
     for (let k = 0; k < 4; k++) { const s = E('i', k <= i ? 'p' : null); s.style.height = (8 + k * 5) + 'px'; st.append(s); }
-    const t = E('div', 't'); t.append(E('b', null, n.namn), E('span', null, n.besk));
+    const t = E('div', 't'); t.append(E('b', null, n.namn), E('span', null, resonerar(aktivModell() && aktivModell().entry) ? n.beskR : n.besk));
     b.append(st, t); b.insertAdjacentHTML('beforeend', IKON.bock);
     b.onclick = () => { pref.niva = n.id; sparaPref(); stangDialog(); renderAllt(); };
     h.append(b);
