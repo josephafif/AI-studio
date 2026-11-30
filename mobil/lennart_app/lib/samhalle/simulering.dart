@@ -22,7 +22,7 @@ class TextDel extends Del {
 }
 
 class SpecialDel extends Del {
-  final String s; // bos, start (<|im_start|>), slut (<|im_end|>)
+  final String s; // bos, start (<|im_start|>), slut (<|im_end|>), tomtanke (<think></think> om modellen resonerar)
   SpecialDel(this.s);
   @override
   Map<String, Object?> get json => {'s': s};
@@ -382,7 +382,8 @@ class Simulering {
     for (final (roll, text) in meddelanden) {
       delar.addAll([SpecialDel('start'), TextDel('$roll\n$text'), SpecialDel('slut'), TextDel('\n')]);
     }
-    delar.addAll([SpecialDel('start'), TextDel('assistant\n"')]); // förifyllt citattecken: modellen talar som personen
+    // Resonerande modeller (Lennart 5.x) får ett tomt <think></think> – repliken ska vara tal, inte resonemang.
+    delar.addAll([SpecialDel('start'), TextDel('assistant\n'), SpecialDel('tomtanke'), TextDel('"')]); // förifyllt citattecken
     return (delar, Tanke(varld.dag, s.id, vem, system, meddelanden));
   }
 

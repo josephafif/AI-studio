@@ -37,6 +37,9 @@ class BpeTokenizer {
 
   /// Resonerande modell: tecknen för <think> och </think>, annars null.
   (int, int)? tanke;
+
+  /// Tidigare svar i samtalet skrivs som <think></think>svar (LFM3:s mall).
+  bool tomTankeIHistorik = false;
   final Set<int> _bannedExtra = {};
 
   /// Tokens som aldrig får skrivas i ett svar.
@@ -68,6 +71,7 @@ class BpeTokenizer {
     tok.chat = (j['chat'] as String?) ?? 'lennart';
     final t = j['tanke'] as List?;
     if (t != null && t.length == 2) tok.tanke = (t[0] as int, t[1] as int);
+    tok.tomTankeIHistorik = j['tom_tanke_i_historik'] == true;
     tok._bannedExtra.addAll(((j['banned'] as List?) ?? const []).cast<int>());
     if (j['hela_ord'] == true) {
       tok._helaOrd = true;
@@ -130,10 +134,14 @@ class BpeTokenizer {
     if (chat == 'chatml') {
       final out = <int>[if (bosId >= 0) bosId];
       final radbyte = encode('\n');
+      final tt = tanke;
       for (final t in turns) {
         out
           ..add(userId) // <|im_start|>
-          ..addAll(encode('${t.fromUser ? 'user' : 'assistant'}\n${t.text.trim()}'))
+          ..addAll(encode(t.fromUser ? 'user\n' : 'assistant\n'));
+        if (!t.fromUser && tomTankeIHistorik && tt != null) out.addAll([tt.$1, tt.$2]);
+        out
+          ..addAll(encode(t.text.trim()))
           ..add(endId) // <|im_end|>
           ..addAll(radbyte);
       }

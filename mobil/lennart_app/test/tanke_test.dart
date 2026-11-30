@@ -8,7 +8,7 @@ import 'package:lennart_app/core/tokenizer.dart';
 
 const pad = 256, bos = 257, start = 258, slut = 259, think = 260, unthink = 261, he = 262, hello = 263;
 
-String tokJson({bool helaOrd = true, bool tanke = true}) => jsonEncode({
+String tokJson({bool helaOrd = true, bool tanke = true, bool historik = false}) => jsonEncode({
   'format': 'lennart-tok-1',
   'pattern': r'\S+|\s+',
   'byte_to_id': [for (var i = 0; i < 256; i++) i],
@@ -28,6 +28,7 @@ String tokJson({bool helaOrd = true, bool tanke = true}) => jsonEncode({
   'special': {'pad': pad, 'bos': bos, 'user': start, 'assistant': start, 'end': slut},
   'banned': [pad, bos, start],
   if (tanke) 'tanke': [think, unthink],
+  if (historik) 'tom_tanke_i_historik': true,
 });
 
 /// Låtsasmotor: efter prompten "säger" den [manus] token för token och sedan slut.
@@ -138,6 +139,17 @@ void main() {
     expect(m.forstaPrompt!.sublist(m.forstaPrompt!.length - 2), [think, unthink]);
     expect(text(h, 'tanke'), isEmpty);
     expect(text(h, 'token'), 'direkt');
+  });
+
+  test('LFM3: tidigare svar får <think></think> framför sig i historiken', () {
+    final turer = [const ChatTurn(true, 'hej'), const ChatTurn(false, 'svar'), const ChatTurn(true, 'igen')];
+    final med = BpeTokenizer.fromJson(tokJson(historik: true)).encodeChat(turer);
+    final utan = BpeTokenizer.fromJson(tokJson()).encodeChat(turer);
+    final i = med.indexOf(think);
+    expect(i, greaterThan(0));
+    expect(med[i + 1], unthink);
+    expect(utan.contains(think), isFalse);
+    expect(med.length, utan.length + 2);
   });
 
   test('modeller utan tänkande påverkas inte', () {

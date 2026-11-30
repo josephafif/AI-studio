@@ -1,4 +1,5 @@
-"""Gör om en LFM2-modell (Liquid AI, t.ex. LFM2.5-350M) till Lennarts format: .lmod + .tok.json + .lennart.
+"""Gör om en LFM2- eller LFM3-modell (Liquid AI, t.ex. LFM2.5-350M, LFM3-1.7B) till Lennarts format:
+.lmod + .tok.json + .lennart.
 
     python tools/exportera_lfm2.py <hf-mapp> <utmapp> [--id lfm2-5-350m] [--namn "LFM2.5 350M"] [--ctx 2048] [--float]
 
@@ -162,21 +163,39 @@ def main() -> int:
     a = ap.parse_args()
 
     cfg = json.loads((a.src / "config.json").read_text())
-    if cfg.get("model_type") != "lfm2":
-        raise SystemExit("Inte en LFM2-modell")
+    if cfg.get("model_type") not in ("lfm2", "lfm3"):
+        raise SystemExit("Inte en LFM2- eller LFM3-modell")
+    lfm3 = cfg["model_type"] == "lfm3"
     sd = Vikter(a.src)
     d, layers, heads, kv = cfg["hidden_size"], cfg["num_hidden_layers"], cfg["num_attention_heads"], cfg["num_key_value_heads"]
     vocab, L = cfg["vocab_size"], cfg["conv_L_cache"]
     typer = cfg["layer_types"]
     ff = sd.form("model.layers.0.feed_forward.w1.weight")[0]
-    theta = (cfg.get("rope_parameters") or {}).get("rope_theta", cfg.get("rope_theta", 1e6))
+    rp = cfg.get("rope_parameters") or {}
     eps = cfg.get("norm_eps", 1e-5)
-    mask = sum(1 << i for i, t in enumerate(typer) if t == "full_attention")
+    hd = d // heads
+    if lfm3:
+        # LFM3: globala lager med partiell RoPE, glidlager (sliding_attention) med eget fönster och egen theta.
+        assert cfg.get("head_dim", hd) == hd, "motorn förutsätter head_dim = hidden_size / heads"
+        full, glid = rp["full_attention"], rp.get("sliding_attention", rp["full_attention"])
+        assert full.get("rope_type", "default") == "default" and glid.get("rope_type", "default") == "default"
+        theta = full["rope_theta"]
+        par = lambda r: int(r.get("partial_rotary_factor", 1.0) * hd) // 2  # noqa: E731
+        mask = sum(1 << i for i, t in enumerate(typer) if t in ("full_attention", "sliding_attention"))
+        glidmask = sum(1 << i for i, t in enumerate(typer) if t == "sliding_attention")
+        flaggor = 1 | (2 if cfg.get("use_sandwich_norm") else 0)
+        utokat = [glidmask, cfg.get("sliding_window") or 0, f32bits(glid["rope_theta"]), par(full), par(glid), flaggor]
+    else:
+        theta = rp.get("rope_theta", cfg.get("rope_theta", 1e6))
+        mask = sum(1 << i for i, t in enumerate(typer) if t == "full_attention")
+        flaggor = 0
     assert cfg.get("tie_embedding", True), "Motorn förutsätter delade in- och utvikter"
     quant = not a.float
     lage = 0 if a.float else 1 if a.per_rad else 2  # kvantläge i huvudet
     a.out.mkdir(parents=True, exist_ok=True)
-    w = Writer(a.out / f"{a.id}.lmod", [2, vocab, d, layers, heads, a.ctx, kv, ff, lage, 1, L, mask, f32bits(theta), f32bits(eps)])
+    w = Writer(a.out / f"{a.id}.lmod", [2, vocab, d, layers, heads, a.ctx, kv, ff, lage, 2 if lfm3 else 1, L, mask, f32bits(theta), f32bits(eps)])
+    if lfm3:  # utökat huvud på 64 byte (se load_lfm i mobil/engine/lmengine.c)
+        w.fh.write(struct.pack("<16i", *(utokat + [0] * (16 - len(utokat)))))
     g = lambda k: sd[k].float()  # noqa: E731
     mat = (lambda t: mat_grupp(w, t)) if lage == 2 else (lambda t: w.mat(t, quant))  # noqa: E731
     mat(g("model.embed_tokens.weight"))
@@ -184,7 +203,16 @@ def main() -> int:
         p = f"model.layers.{i}."
         w.f32(g(p + "operator_norm.weight"))
         w.f32(g(p + "ffn_norm.weight"))
-        if typer[i] == "full_attention":
+        if flaggor & 2:
+            w.f32(g(p + "post_operator_norm.weight"))
+            w.f32(g(p + "post_ffn_norm.weight"))
+        if lfm3 and typer[i] in ("full_attention", "sliding_attention"):
+            for n in ["q_proj", "k_proj", "v_proj", "o_proj"]:
+                mat(g(p + f"self_attn.{n}.weight"))
+            w.f32(g(p + "self_attn.q_norm.weight"))
+            w.f32(g(p + "self_attn.k_norm.weight"))
+            w.f32(g(p + "self_attn.gate_proj.weight"))  # grind per huvud, behålls i float32 (liten)
+        elif typer[i] == "full_attention":
             for n in ["q_proj", "k_proj", "v_proj", "out_proj"]:
                 mat(g(p + f"self_attn.{n}.weight"))
             w.f32(g(p + "self_attn.q_layernorm.weight"))
@@ -199,6 +227,8 @@ def main() -> int:
     w.close()
 
     tok = lfm_tokenizer(json.loads((a.src / "tokenizer.json").read_text()), vocab, a.tanker)
+    if lfm3 and a.tanker:
+        tok["tom_tanke_i_historik"] = True  # mallen skriver tidigare svar som <think></think>svar
     (a.out / f"{a.id}.tok.json").write_text(json.dumps(tok), encoding="utf-8")
     licens = (a.src / "LICENSE").read_text(encoding="utf-8")
     # En vidaretränad modell har en egen notering (ANDRINGAR.txt från moln/lennart4/lfm_trana.py).
@@ -211,7 +241,7 @@ def main() -> int:
     entry = {
         "id": a.id, "name": a.namn, "description": a.beskrivning, "params": params, "steps": 0, "context": a.ctx, "vocab": vocab,
         "quant": ["float32", "int8", "int8-g64"][lage], "temperature": 0.3, "max_tokens": a.max_tokens, "top_k": 40, "hue": a.hue, "badge": a.badge,
-        "arkitektur": "lfm2", **({"tanker": True} if a.tanker else {}), "kalla": f"https://huggingface.co/{a.kalla}",
+        "arkitektur": cfg["model_type"], **({"tanker": True} if a.tanker else {}), "kalla": f"https://huggingface.co/{a.kalla}",
         **({"bas": f"https://huggingface.co/{a.bas}"} if a.bas else {}),
         "licens": "LFM Open License v1.0", "licens_text": licens, "andringar": andringar,
         # Appen kontrollerar storleken efter importen (fångar en saknad eller skadad del i ett delat paket).

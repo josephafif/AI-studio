@@ -52,10 +52,13 @@ typedef struct {
     const float *qkv_b, *proj_b, *fc_b, *out_b; /* NULL utan bias */
 } Layer;
 
-/* LFM2-lager: antingen attention eller kort faltning, alltid följt av SwiGLU. */
+/* LFM2/LFM3-lager: antingen attention eller kort faltning, alltid följt av SwiGLU. */
 typedef struct {
     const float *norm1, *norm2;      /* operator_norm och ffn_norm (RMSNorm) */
+    const float *post1, *post2;      /* LFM3: normer efter operatorn och efter FFN ("sandwich"), annars NULL */
     int attn, slot;                  /* attention eller faltning; plats i respektive cache */
+    int slide;                       /* LFM3: attention med glidande fönster (sliding_attention) */
+    const float *gate;               /* LFM3: grind per huvud [huvuden][d], sigmoid, annars NULL */
     Mat q, k, v, o;                  /* attention */
     const float *qn, *kn;            /* RMSNorm per huvud för q och k */
     Mat in, out;                     /* faltning: in_proj [3d][d] och out_proj [d][d] */
@@ -67,9 +70,12 @@ typedef struct {
 
 typedef struct LM {
     int vocab, d, layers, heads, ctx, has_bias, gelu_tanh, quant;
-    int arch;                 /* 0 = GPT (Lennart 1–3), 1 = LFM2 */
+    int arch;                 /* 0 = GPT (Lennart 1–3), 1 = LFM2, 2 = LFM3 */
     int kv_heads, ffdim, conv_L; /* LFM2 */
     float rope_theta, eps;
+    int window;               /* LFM3: fönstret för glidande attention (0 = inget) */
+    float *rope_cos2, *rope_sin2; /* LFM3: RoPE för glidlagren (egen theta och fullt antal par) */
+    float *gates;             /* LFM3: grindvärden [bit][huvuden] */
     LfmLayer *F;
     float *ccache;            /* faltningarnas indata (B·x) [faltningslager][ctx][d] */
     float *rope_cos, *rope_sin, *ff2;
@@ -157,6 +163,7 @@ EXPORT void lm_free(LM *m) {
         else unmap_file(m->map, m->map_size);
     }
     free(m->L); free(m->F); free(m->ccache); free(m->rope_cos); free(m->rope_sin); free(m->ff2);
+    free(m->rope_cos2); free(m->rope_sin2); free(m->gates);
     free(m->kcache); free(m->vcache);
     free(m->x); free(m->h); free(m->qkv); free(m->att); free(m->ff); free(m->logits); free(m->scores);
     free(m);
@@ -365,22 +372,60 @@ static float gelu(float x, int tanh_approx) {
  * lagertyper (bit l = attention), rope_theta (float), eps (float). Vikterna i ordning: inbäddning,
  * för varje lager norm1, norm2, (q, k, v, o, qnorm, knorm) eller (in, kärna [d][L], out), w1, w3, w2,
  * och sist slutnormen. Utmatningslagret delar vikter med inbäddningen. */
+/* Fyller en RoPE-tabell: de första [par] frekvensparen roteras med theta^(-2i/hd), resten står still
+ * (LFM3:s partiella RoPE behåller hela huvudets frekvensserie och nollar svansen). */
+static void rope_tabell(float *cs, float *sn, int T, int hd, float theta, int par) {
+    const int h2 = hd / 2;
+    for (int i = 0; i < h2; i++) {
+        const float inv = i < par ? 1.0f / powf(theta, (float)(2 * i) / (float)hd) : 0.0f;
+        for (int p = 0; p < T; p++) {
+            const float a = (float)p * inv;
+            cs[(size_t)p * h2 + i] = (float)cos((double)a);
+            sn[(size_t)p * h2 + i] = (float)sin((double)a);
+        }
+    }
+}
+
+/* LFM2 och LFM3 (formatversion 2).
+ * hd: 2, vocab, d, lager, heads, ctx, kv-heads, ff, kvant, arkitektur (1 = LFM2, 2 = LFM3), faltningslängd L,
+ * lagertyper (bit l = attention), rope_theta (float), eps (float).
+ * LFM3 har ett utökat huvud på 64 byte direkt efter: glidlager (bit l), fönster, glidlagrens rope_theta (float),
+ * roterade frekvenspar i globala lager, roterade par i glidlager, flaggor (1 = grind per huvud, 2 = normer
+ * efter operatorn och FFN).
+ * Vikterna i ordning: inbäddning, för varje lager norm1, norm2, (LFM3 med flagga 2: post1, post2),
+ * (q, k, v, o, qnorm, knorm, (LFM3 med flagga 1: grind [heads][d])) eller (in, kärna [d][L], out), w1, w3, w2,
+ * och sist slutnormen. Utmatningslagret delar vikter med inbäddningen. */
 static LM *load_lfm(LM *m, const int32_t *hd, char *err, int errlen) {
-    m->arch = 1;
+    m->arch = hd[9];
     m->vocab = hd[1]; m->d = hd[2]; m->layers = hd[3]; m->heads = hd[4]; m->ctx = hd[5];
     m->kv_heads = hd[6]; m->ffdim = hd[7]; m->quant = hd[8]; m->conv_L = hd[10];
     const uint32_t typer = (uint32_t)hd[11];
     memcpy(&m->rope_theta, &hd[12], 4);
     memcpy(&m->eps, &hd[13], 4);
     const int d = m->d, H = m->heads;
-    if (hd[9] != 1 || d <= 0 || H <= 0 || d % H || m->kv_heads <= 0 || H % m->kv_heads || m->ctx <= 0 ||
+    if ((hd[9] != 1 && hd[9] != 2) || d <= 0 || H <= 0 || d % H || m->kv_heads <= 0 || H % m->kv_heads || m->ctx <= 0 ||
         m->vocab <= 0 || m->ffdim <= 0 || m->conv_L < 1 || m->conv_L > 16 || m->layers <= 0 || m->layers > 32 ||
         (d / H) % 2 || !(m->eps > 0) || !(m->rope_theta > 0) || m->quant < 0 || m->quant > 2 ||
         (m->quant == 2 && (d % LM_GROUP || m->ffdim % LM_GROUP))) {
-        lm_free(m); snprintf(err, errlen, "ogiltigt huvud i .lmod (LFM2)"); return NULL;
+        lm_free(m); snprintf(err, errlen, "ogiltigt huvud i .lmod (LFM)"); return NULL;
     }
     const int hdim = d / H, kvd = m->kv_heads * hdim, T = m->ctx, L = m->conv_L, h2 = hdim / 2;
+    uint32_t glid = 0;
+    int par_a = h2, par_b = h2, flaggor = 0;
+    float theta2 = m->rope_theta;
     size_t off = 64;
+    if (m->arch == 2) {
+        if (m->map_size < 128) { lm_free(m); snprintf(err, errlen, "filen är för kort"); return NULL; }
+        const int32_t *ex = (const int32_t *)((const char *)m->map + 64);
+        glid = (uint32_t)ex[0] & typer;
+        m->window = ex[1];
+        memcpy(&theta2, &ex[2], 4);
+        par_a = ex[3]; par_b = ex[4]; flaggor = ex[5];
+        if (m->window < 0 || !(theta2 > 0) || par_a < 0 || par_a > h2 || par_b < 0 || par_b > h2) {
+            lm_free(m); snprintf(err, errlen, "ogiltigt huvud i .lmod (LFM3)"); return NULL;
+        }
+        off = 128;
+    }
     m->wte = take_mat(m, &off, m->vocab, d);
     m->F = calloc(m->layers, sizeof(LfmLayer));
     if (!m->F) { lm_free(m); snprintf(err, errlen, "för lite minne"); return NULL; }
@@ -388,13 +433,19 @@ static LM *load_lfm(LM *m, const int32_t *hd, char *err, int errlen) {
     for (int l = 0; l < m->layers; l++) {
         LfmLayer *y = &m->F[l];
         y->attn = (typer >> l) & 1u;
+        y->slide = (glid >> l) & 1u;
         y->norm1 = take_f(m, &off, d);
         y->norm2 = take_f(m, &off, d);
+        if (flaggor & 2) {
+            y->post1 = take_f(m, &off, d);
+            y->post2 = take_f(m, &off, d);
+        }
         if (y->attn) {
             y->slot = na++;
             y->q = take_mat(m, &off, d, d); y->k = take_mat(m, &off, kvd, d);
             y->v = take_mat(m, &off, kvd, d); y->o = take_mat(m, &off, d, d);
             y->qn = take_f(m, &off, hdim); y->kn = take_f(m, &off, hdim);
+            if (flaggor & 1) y->gate = take_f(m, &off, (size_t)H * d);
         } else {
             y->slot = nc++;
             y->in = take_mat(m, &off, 3 * d, d);
@@ -421,19 +472,16 @@ static LM *load_lfm(LM *m, const int32_t *hd, char *err, int errlen) {
     m->scores = malloc(C * H * (size_t)T * sizeof(float));
     m->rope_cos = malloc((size_t)T * h2 * sizeof(float));
     m->rope_sin = malloc((size_t)T * h2 * sizeof(float));
+    m->rope_cos2 = malloc((size_t)T * h2 * sizeof(float));
+    m->rope_sin2 = malloc((size_t)T * h2 * sizeof(float));
+    m->gates = malloc(C * H * sizeof(float));
     if (!m->kcache || !m->vcache || !m->ccache || !m->x || !m->h || !m->att || !m->qkv || !m->ff || !m->ff2 ||
-        !m->logits || !m->scores || !m->rope_cos || !m->rope_sin) {
+        !m->logits || !m->scores || !m->rope_cos || !m->rope_sin || !m->rope_cos2 || !m->rope_sin2 || !m->gates) {
         lm_free(m); snprintf(err, errlen, "för lite minne"); return NULL;
     }
     /* RoPE som i referensen: frekvenserna i float32, vinkeln pos · frekvens i float32. */
-    for (int i = 0; i < h2; i++) {
-        const float inv = 1.0f / powf(m->rope_theta, (float)(2 * i) / (float)hdim);
-        for (int p = 0; p < T; p++) {
-            const float a = (float)p * inv;
-            m->rope_cos[(size_t)p * h2 + i] = (float)cos((double)a);
-            m->rope_sin[(size_t)p * h2 + i] = (float)sin((double)a);
-        }
-    }
+    rope_tabell(m->rope_cos, m->rope_sin, T, hdim, m->rope_theta, par_a);
+    rope_tabell(m->rope_cos2, m->rope_sin2, T, hdim, theta2, par_b);
     return m;
 }
 
@@ -493,9 +541,22 @@ static int eval_lfm(LM *m, const int32_t *toks, int n, float *all) {
                 matmul(q, h, c, &y->q, NULL);
                 matmul(kb, h, c, &y->k, NULL);
                 matmul(vb, h, c, &y->v, NULL);
+                if (y->gate) { /* LFM3: grind per huvud av den normerade indatan, sigmoid */
+                    for (int i = 0; i < c; i++) {
+                        const float *hi = h + (size_t)i * d;
+                        for (int a = 0; a < H; a++) {
+                            const float *g = y->gate + (size_t)a * d;
+                            float s = 0;
+                            #pragma omp simd reduction(+:s)
+                            for (int k = 0; k < d; k++) s += g[k] * hi[k];
+                            m->gates[(size_t)i * H + a] = 1.0f / (1.0f + expf(-s));
+                        }
+                    }
+                }
+                const float *rc = y->slide ? m->rope_cos2 : m->rope_cos, *rs = y->slide ? m->rope_sin2 : m->rope_sin;
                 for (int i = 0; i < c; i++) {
                     const int pos = p0 + i;
-                    const float *cs = m->rope_cos + (size_t)pos * h2, *sn = m->rope_sin + (size_t)pos * h2;
+                    const float *cs = rc + (size_t)pos * h2, *sn = rs + (size_t)pos * h2;
                     for (int a = 0; a < H; a++) {
                         float *v = q + (size_t)i * d + a * hd;
                         rmsnorm(v, v, y->qn, hd, m->eps);
@@ -514,9 +575,11 @@ static int eval_lfm(LM *m, const int32_t *toks, int n, float *all) {
                     for (int a = 0; a < H; a++) {
                         const float *qv = q + (size_t)i * d + a * hd;
                         const int kvh = a / grp, last = p0 + i;
+                        /* Glidande fönster (LFM3): bara de senaste [window] positionerna, den egna inräknad. */
+                        const int first = y->slide && m->window > 0 && last - m->window + 1 > 0 ? last - m->window + 1 : 0;
                         float *sc = m->scores + ((size_t)i * H + a) * T;
                         float mx = -1e30f;
-                        for (int j = 0; j <= last; j++) {
+                        for (int j = first; j <= last; j++) {
                             const float *kv = K + (size_t)j * kvd + kvh * hd;
                             float s = 0;
                             #pragma omp simd reduction(+:s)
@@ -526,11 +589,12 @@ static int eval_lfm(LM *m, const int32_t *toks, int n, float *all) {
                             if (s > mx) mx = s;
                         }
                         float sum = 0;
-                        for (int j = 0; j <= last; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
+                        for (int j = first; j <= last; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
                         float *o = m->att + (size_t)i * d + a * hd;
                         for (int e = 0; e < hd; e++) o[e] = 0;
-                        for (int j = 0; j <= last; j++) {
-                            const float pj = sc[j] / sum;
+                        const float gv = y->gate ? m->gates[(size_t)i * H + a] : 1.0f;
+                        for (int j = first; j <= last; j++) {
+                            const float pj = gv * sc[j] / sum;
                             const float *vv = Vc + (size_t)j * kvd + kvh * hd;
                             for (int e = 0; e < hd; e++) o[e] += pj * vv[e];
                         }
@@ -561,12 +625,14 @@ static int eval_lfm(LM *m, const int32_t *toks, int n, float *all) {
                 }
                 matmul(h, m->att, c, &y->out, NULL);
             }
+            if (y->post1) for (int i = 0; i < c; i++) rmsnorm(h + (size_t)i * d, h + (size_t)i * d, y->post1, d, m->eps);
             for (size_t k = 0; k < (size_t)c * d; k++) x[k] += h[k];
             for (int i = 0; i < c; i++) rmsnorm(h + (size_t)i * d, x + (size_t)i * d, y->norm2, d, m->eps);
             matmul(m->ff, h, c, &y->w1, NULL);
             matmul(m->ff2, h, c, &y->w3, NULL);
             for (size_t k = 0; k < (size_t)c * F; k++) m->ff[k] = silu(m->ff[k]) * m->ff2[k];
             matmul(h, m->ff, c, &y->w2, NULL);
+            if (y->post2) for (int i = 0; i < c; i++) rmsnorm(h + (size_t)i * d, h + (size_t)i * d, y->post2, d, m->eps);
             for (size_t k = 0; k < (size_t)c * d; k++) x[k] += h[k];
         }
         m->pos = p0 + c;
@@ -586,7 +652,7 @@ static int eval_lfm(LM *m, const int32_t *toks, int n, float *all) {
 
 /* Matar in n tokens efter det som redan finns i cachen. Returnerar 0, eller -1 om kontexten tar slut. */
 EXPORT int lm_eval(LM *m, const int32_t *toks, int n) {
-    if (m->arch == 1) return eval_lfm(m, toks, n, NULL);
+    if (m->arch >= 1) return eval_lfm(m, toks, n, NULL);
     const int d = m->d, H = m->heads, hd = d / H, T = m->ctx, p0 = m->pos;
     if (n <= 0 || p0 + n > T) return -1;
     for (int i = 0; i < n; i++) {
@@ -658,7 +724,7 @@ EXPORT int lm_eval(LM *m, const int32_t *toks, int n) {
  * Används för att kontrollera flera föreslagna tokens i ett enda pass: vikterna läses en gång
  * för alla n tokens, vilket är det som kostar på en telefon. */
 EXPORT int lm_eval_all(LM *m, const int32_t *toks, int n, float *out) {
-    if (m->arch == 1) return eval_lfm(m, toks, n, out);
+    if (m->arch >= 1) return eval_lfm(m, toks, n, out);
     const int rc = lm_eval(m, toks, n);
     if (rc != 0) return rc;
     const int d = m->d;

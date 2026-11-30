@@ -294,6 +294,10 @@ List<int> delarTillIds(BpeTokenizer tok, List delar) {
       ids.addAll(tok.encode(m['t'] as String));
     } else if (m['ids'] != null) {
       ids.addAll((m['ids'] as List).cast<int>());
+    } else if (m['s'] == 'tomtanke') {
+      // Resonerande modell utan resonemang: <think></think>. Andra modeller: ingenting.
+      final t = tok.tanke;
+      if (t != null) ids.addAll([t.$1, t.$2]);
     } else {
       final id = switch (m['s']) {
         'bos' => tok.bosId,

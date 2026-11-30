@@ -19,8 +19,8 @@ import '../samhalle/simulering.dart';
 import '../samhalle/varld.dart';
 import 'theme.dart';
 
-/// Modeller som kan driva agenterna (LFM2-familjen, som följer chattmallen).
-bool kanDrivaSamhalle(ModelInfo m) => m.json['arkitektur'] == 'lfm2';
+/// Modeller som kan driva agenterna (LFM2- och LFM3-familjerna, som följer chattmallen).
+bool kanDrivaSamhalle(ModelInfo m) => const {'lfm2', 'lfm3'}.contains(m.json['arkitektur']);
 
 /// Experimentet lever kvar (pausat) när skärmen stängs, så att man kan gå tillbaka till det.
 class _Kvar {
