@@ -896,4 +896,5 @@ EXPORT int lm_gpu_start(LM *m, char *info, int infolen) {
     return 0;
 }
 EXPORT void lm_gpu_stop(LM *m) { (void)m; }
+EXPORT void lm_gpu_logg(const char *vag) { (void)vag; }
 #endif

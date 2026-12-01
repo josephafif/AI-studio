@@ -19,6 +19,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <stdarg.h>
 #include "lmvulkan_spv.h"
 
 #define VKFUNCS(X) \
@@ -77,6 +78,24 @@ typedef struct Gpu {
     GRef x, h, qkv, att, ff, ff2, sc, kc, vc, cc, logits;
     char namn[256];
 } Gpu;
+
+/* ---------------------------------------------------------------- steg till en loggfil
+ * Appen pekar ut en fil (lm_gpu_logg) innan grafikkortet provas, och varje steg skrivs dit direkt. Om en
+ * drivrutin får appen att krascha finns filen kvar vid nästa start: appen stänger då av grafikkortet och
+ * kan visa i vilket steg det hände. */
+static char gpu_loggvag[1024];
+EXPORT void lm_gpu_logg(const char *vag) { snprintf(gpu_loggvag, sizeof gpu_loggvag, "%s", vag ? vag : ""); }
+static void gpu_steg(const char *fmt, ...) {
+    if (!gpu_loggvag[0]) return;
+    FILE *f = fopen(gpu_loggvag, "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
 
 /* ---------------------------------------------------------------- inläsning av Vulkan */
 static void *gpu_bibliotek(void) {
@@ -410,8 +429,10 @@ static void gpu_fri(Gpu *g) {
 static Gpu *gpu_skapa(LM *m, char *info, int infolen) {
     Gpu *g = calloc(1, sizeof(Gpu));
     if (!g) { snprintf(info, infolen, "inget minne"); return NULL; }
+    gpu_steg("läser in Vulkan");
     g->lib = gpu_bibliotek();
     if (!g->lib) GPU_FEL("Vulkan finns inte på den här enheten");
+    gpu_steg("skapar instans");
     g->gipa = (PFN_vkGetInstanceProcAddr)gpu_symbol(g->lib, "vkGetInstanceProcAddr");
     if (!g->gipa) GPU_FEL("Vulkan saknar vkGetInstanceProcAddr");
     g->vkCreateInstance = (PFN_vkCreateInstance)g->gipa(NULL, "vkCreateInstance");
@@ -447,6 +468,7 @@ static Gpu *gpu_skapa(LM *m, char *info, int infolen) {
     }
     if (bast < 0) GPU_FEL("Inget grafikkort med Vulkan 1.2 och buffer device address");
     g->pd = pds[bast];
+    gpu_steg("valde grafikkort %d av %u", bast + 1, antal);
     VkPhysicalDeviceProperties pr;
     g->vkGetPhysicalDeviceProperties(g->pd, &pr);
     snprintf(g->namn, sizeof g->namn, "%s", pr.deviceName);
@@ -476,6 +498,7 @@ static Gpu *gpu_skapa(LM *m, char *info, int infolen) {
     VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &slaPa};
     di.queueCreateInfoCount = 1;
     di.pQueueCreateInfos = &qi;
+    gpu_steg("öppnar %s (Vulkan %u.%u, drivrutin %u)", g->namn, VK_API_VERSION_MAJOR(pr.apiVersion), VK_API_VERSION_MINOR(pr.apiVersion), pr.driverVersion);
     if (g->vkCreateDevice(g->pd, &di, NULL, &g->dev) != VK_SUCCESS) GPU_FEL("Kunde inte öppna %s", g->namn);
 #define X(f) g->f = (PFN_##f)g->vkGetDeviceProcAddr(g->dev, #f); if (!g->f) GPU_FEL("Vulkan saknar %s", #f);
     VKDEVFUNCS(X)
@@ -498,6 +521,7 @@ static Gpu *gpu_skapa(LM *m, char *info, int infolen) {
     const size_t kodlen[P_ANTAL] = {sizeof spv_matmul_i8, sizeof spv_rmsnorm, sizeof spv_rope, sizeof spv_attention, sizeof spv_elementvis};
     const uint32_t pcs[P_ANTAL] = {sizeof(PcMat), sizeof(PcRms), sizeof(PcRope), sizeof(PcAtt), sizeof(PcElem)};
     for (int p = 0; p < P_ANTAL; p++) {
+        gpu_steg("bygger GPU-program %d av %d", p + 1, P_ANTAL);
         VkShaderModuleCreateInfo si = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         si.codeSize = kodlen[p];
         si.pCode = kod[p];
@@ -522,6 +546,7 @@ static Gpu *gpu_skapa(LM *m, char *info, int infolen) {
     if (gpu_block(g, &g->tok, 4096, 1, 0) != 0) GPU_FEL("Kunde inte skapa tokenbuffert");
     if (gpu_block(g, &g->back, (VkDeviceSize)GPU_CH * V * 4, 1, 1) != 0) GPU_FEL("Kunde inte skapa buffert för logits");
 
+    gpu_steg("laddar upp vikterna (%s)", g->direkt ? "delat minne" : "eget minne");
     /* Vikterna */
     g->L = calloc(m->layers, sizeof(GLayer));
     if (!g->L) GPU_FEL("inget minne");
@@ -551,6 +576,7 @@ static Gpu *gpu_skapa(LM *m, char *info, int infolen) {
         fel = fel || gpu_mat(g, &gl->w1, &y->w1) || gpu_mat(g, &gl->w3, &y->w3) || gpu_mat(g, &gl->w2, &y->w2);
         if (fel) GPU_FEL("Lager %d fick inte plats på grafikkortet (eller har ett format som grafikkortet inte kan)", l);
     }
+    gpu_steg("arbetsminne och cachar");
     /* Arbetsminne och cachar */
     const size_t qkvn = (size_t)(3 * d > d + 2 * kvd ? 3 * d : d + 2 * kvd);
     if (gpu_tensor(g, &g->x, NULL, (size_t)GPU_CH * d * 4) || gpu_tensor(g, &g->h, NULL, (size_t)GPU_CH * d * 4) ||
@@ -560,6 +586,9 @@ static Gpu *gpu_skapa(LM *m, char *info, int infolen) {
         gpu_tensor(g, &g->kc, NULL, (size_t)(nattn ? nattn : 1) * T * kvd * 4) ||
         gpu_tensor(g, &g->vc, NULL, (size_t)(nattn ? nattn : 1) * T * kvd * 4) ||
         gpu_tensor(g, &g->cc, NULL, (size_t)(nconv ? nconv : 1) * T * d * 4)) GPU_FEL("Grafikkortets minne räckte inte till cacharna");
+    /* Delat minne som inte är koherent: se till att grafikkortet ser det som skrivits. */
+    for (int i = 0; i < g->nblock; i++)
+        if (g->block[i].map && !g->block[i].coherent) gpu_flush(g, &g->block[i], 0, VK_WHOLE_SIZE);
     return g;
 }
 
@@ -586,6 +615,7 @@ EXPORT int lm_gpu_start(LM *m, char *info, int infolen) {
     if (!g) { free(facit); m->pos = 0; return 0; }
     m->gpu = g;
     m->pos = 0;
+    gpu_steg("första passet på grafikkortet");
     if (gpu_eval_lfm(m, prov, 4, NULL) != 0) {
         free(facit); lm_gpu_stop(m); m->pos = 0;
         snprintf(info, infolen, "Grafikkortet kunde inte räkna");
@@ -610,6 +640,7 @@ EXPORT int lm_gpu_start(LM *m, char *info, int infolen) {
         snprintf(info, infolen, "Grafikkortet räknade fel (korrelation %.4f), modellen körs på processorn", korr);
         return 0;
     }
+    gpu_steg("kontroll: korrelation %.5f, toppval %d/%d", korr, ta, tb);
     /* Fartprov: ett token i taget, som när svaret skrivs. Grafikkortet efter en uppvärmning; processorn
      * fortsätter från samma fyra tokens (cachen är fylld av facit-körningen). Det snabbaste vinner. */
     const int32_t nasta[4] = {500 % m->vocab, 600 % m->vocab, 700 % m->vocab, 800 % m->vocab};
@@ -631,6 +662,7 @@ EXPORT int lm_gpu_start(LM *m, char *info, int infolen) {
         lm_gpu_stop(m);
         return 0;
     }
+    gpu_steg("klar: %.1f tokens/s (processorn %.1f)", gtok, ctok);
     snprintf(info, infolen, "%s · %.0f tokens/s (processorn %.0f)", g->namn, gtok, ctok);
     return 1;
 }

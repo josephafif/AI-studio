@@ -519,7 +519,12 @@ Future<GenSettings?> editSettings(BuildContext context, GenSettings current, Mod
   var s = current;
   final gpuFore = Prefs.gpu;
   String gpuText() {
-    if (!Prefs.gpu) return 'Av. Allt räknas på processorn.';
+    if (!Prefs.gpu && Prefs.gpuKrasch != null) return 'Av efter en krasch (vid: ${Prefs.gpuKrasch}). Slå på för att prova igen.';
+    if (!Prefs.gpu) {
+      return Catalog.isDesktop
+          ? 'Av. Allt räknas på processorn.'
+          : 'Av. Grafikkortet är nytt på telefoner – slå på för att prova. Kraschar appen stängs det av automatiskt.';
+    }
     if (Prefs.gpu != gpuFore) return 'Gäller från nästa svar (modellen läses in igen).';
     if (engine?.gpu != null) return 'Används: ${engine!.gpu}';
     if (engine?.gpuOrsak != null) return engine!.gpuOrsak!;

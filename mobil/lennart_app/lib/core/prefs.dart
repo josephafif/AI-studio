@@ -32,9 +32,18 @@ class Prefs {
   }
 
   /// Grafikkortet (Vulkan) för de stora modellerna, när det finns ett som är snabbare än processorn.
-  static bool get gpu => _data['gpu'] != false; // på som standard
+  /// På datorn som standard; på telefoner är det nytt och får slås på (en krasch stänger av det igen).
+  static bool get gpu => (_data['gpu'] as bool?) ?? !(Platform.isAndroid || Platform.isIOS);
   static set gpu(bool v) {
     _data['gpu'] = v;
+    if (v) _data.remove('gpuKrasch');
+    _save();
+  }
+
+  /// Sista steget innan grafikkortet fick appen att krascha (från motorns logg), eller null.
+  static String? get gpuKrasch => _data['gpuKrasch'] as String?;
+  static set gpuKrasch(String? v) {
+    _data['gpuKrasch'] = v;
     _save();
   }
 

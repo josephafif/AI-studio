@@ -50,6 +50,7 @@ class NativeModel implements Motor {
   static final _logprob = lib.lookupFunction<_LogprobC, _LogprobD>('lm_logprob');
   static final _logits = lib.lookupFunction<_LogitsC, _LogitsC>('lm_logits');
   static final _evalAll = lib.lookupFunction<_EvalAllC, _EvalAllD>('lm_eval_all');
+  static final _gpuLogg = lib.lookupFunction<Void Function(Pointer<Utf8>), void Function(Pointer<Utf8>)>('lm_gpu_logg');
   static final _gpuStart = lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32), int Function(Pointer<Void>, Pointer<Utf8>, int)>(
     'lm_gpu_start',
   );
@@ -87,6 +88,18 @@ class NativeModel implements Motor {
     } finally {
       calloc.free(p);
       calloc.free(err);
+    }
+  }
+
+  /// Filen som motorn skriver varje steg till när grafikkortet provas ('' = ingen).
+  static void gpuLogg(String vag) {
+    final p = vag.toNativeUtf8();
+    try {
+      _gpuLogg(p);
+    } catch (_) {
+      // äldre motor utan loggen
+    } finally {
+      calloc.free(p);
     }
   }
 

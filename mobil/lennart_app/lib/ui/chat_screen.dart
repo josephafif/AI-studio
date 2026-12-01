@@ -79,6 +79,10 @@ class _ChatScreenState extends State<ChatScreen> {
     Prefs.modelId = m.id;
     try {
       await _engine.load(m.id, widget.catalog.modelPath(m), widget.catalog.tokenizerPath(m));
+      if (_engine.nyKrasch) {
+        _engine.nyKrasch = false;
+        _toast(_engine.gpuOrsak ?? 'Grafikkortet stängdes av efter en krasch.');
+      }
     } catch (e) {
       _toast('Kunde inte läsa in ${m.name}: $e');
     }

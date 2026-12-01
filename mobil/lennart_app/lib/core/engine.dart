@@ -7,6 +7,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'ffi.dart';
 import 'generering.dart';
@@ -131,6 +132,18 @@ class LennartEngine {
 
   /// Varför modellen inte körs på grafikkortet (när det inte gör det).
   String? gpuOrsak;
+
+  /// Sant en gång efter att grafikkortet fått appen att krascha förra gången (appen visar [gpuOrsak]).
+  bool nyKrasch = false;
+
+  /// Skyddsnätet: filen finns medan grafikkortet provas. Finns den när appen startar kraschade förra försöket.
+  static Future<File?> _gpuLoggfil() async {
+    try {
+      return File('${(await getApplicationSupportDirectory()).path}/gpu-provar.txt');
+    } catch (_) {
+      return null; // t.ex. i tester
+    }
+  }
   int _rawNr = 0;
 
   Future<void> _ensure() async {
@@ -154,13 +167,35 @@ class LennartEngine {
     final reply = _events.stream.firstWhere((m) => m['type'] == 'loaded' || m['type'] == 'loadError');
     final threads = (Platform.numberOfProcessors - 1).clamp(1, 8);
     loadedId = null; // den förra modellen släpps i isolaten innan den nya läses in
-    _cmd!.send({'cmd': 'load', 'model': modelPath, 'tok': tokenizerPath, 'threads': threads, 'gpu': Prefs.gpu});
+    final logg = await _gpuLoggfil();
+    if (logg != null && await logg.exists()) {
+      final rader = (await logg.readAsString()).trim().split('\n');
+      final steg = rader.isEmpty ? 'okänt steg' : rader.last;
+      try {
+        await logg.delete();
+      } catch (_) {}
+      Prefs.gpu = false;
+      Prefs.gpuKrasch = steg;
+      nyKrasch = true;
+    }
+    _cmd!.send({
+      'cmd': 'load',
+      'model': modelPath,
+      'tok': tokenizerPath,
+      'threads': threads,
+      'gpu': Prefs.gpu,
+      if (logg != null) 'gpuLogg': logg.path,
+    });
     final m = await reply;
     if (m['type'] == 'loadError') throw StateError((m['message'] as String).replaceFirst('Bad state: ', ''));
     loadedId = id;
     context = m['context'] as int;
     gpu = m['gpu'] as String?;
     gpuOrsak = m['orsak'] as String?;
+    if (nyKrasch) {
+      gpuOrsak = 'Grafikkortet fick appen att stänga förra gången (vid: ${Prefs.gpuKrasch}). Lennart körs nu på processorn; '
+          'du kan prova igen under Inställningar.';
+    }
   }
 
   /// Strömmar svaret på samtalet. Avbryt med [stop].
@@ -439,7 +474,19 @@ void _main(SendPort toUi) {
         model = NativeModel.load(m['model'] as String, m['threads'] as int);
         String? gpu, orsak;
         if (m['gpu'] == true) {
+          // Skyddsnätet: filen skrivs innan och tas bort efter. Kraschar en drivrutin finns den kvar.
+          final loggVag = m['gpuLogg'] as String?;
+          if (loggVag != null) {
+            File(loggVag).writeAsStringSync('provar grafikkortet\n', flush: true);
+            NativeModel.gpuLogg(loggVag);
+          }
           final (ok, text) = model!.startGpu();
+          if (loggVag != null) {
+            NativeModel.gpuLogg('');
+            try {
+              File(loggVag).deleteSync();
+            } catch (_) {}
+          }
           if (ok) {
             gpu = text;
           } else {
