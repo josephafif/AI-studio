@@ -10,6 +10,7 @@ import 'package:ffi/ffi.dart';
 
 import 'ffi.dart';
 import 'generering.dart';
+import 'prefs.dart';
 import 'tokenizer.dart';
 
 /// Hur mycket Lennart får "tänka" innan svaret visas.
@@ -124,6 +125,12 @@ class LennartEngine {
   final Pointer<Int32> _stop = calloc<Int32>();
   String? loadedId;
   int context = 0;
+
+  /// Grafikkortet modellen körs på (namn och fart), eller null när den körs på processorn.
+  String? gpu;
+
+  /// Varför modellen inte körs på grafikkortet (när det inte gör det).
+  String? gpuOrsak;
   int _rawNr = 0;
 
   Future<void> _ensure() async {
@@ -147,11 +154,13 @@ class LennartEngine {
     final reply = _events.stream.firstWhere((m) => m['type'] == 'loaded' || m['type'] == 'loadError');
     final threads = (Platform.numberOfProcessors - 1).clamp(1, 8);
     loadedId = null; // den förra modellen släpps i isolaten innan den nya läses in
-    _cmd!.send({'cmd': 'load', 'model': modelPath, 'tok': tokenizerPath, 'threads': threads});
+    _cmd!.send({'cmd': 'load', 'model': modelPath, 'tok': tokenizerPath, 'threads': threads, 'gpu': Prefs.gpu});
     final m = await reply;
     if (m['type'] == 'loadError') throw StateError((m['message'] as String).replaceFirst('Bad state: ', ''));
     loadedId = id;
     context = m['context'] as int;
+    gpu = m['gpu'] as String?;
+    gpuOrsak = m['orsak'] as String?;
   }
 
   /// Strömmar svaret på samtalet. Avbryt med [stop].
@@ -428,7 +437,16 @@ void _main(SendPort toUi) {
         model = null;
         tok = BpeTokenizer.fromJson(File(m['tok'] as String).readAsStringSync());
         model = NativeModel.load(m['model'] as String, m['threads'] as int);
-        toUi.send({'type': 'loaded', 'context': model!.info.context});
+        String? gpu, orsak;
+        if (m['gpu'] == true) {
+          final (ok, text) = model!.startGpu();
+          if (ok) {
+            gpu = text;
+          } else {
+            orsak = text;
+          }
+        }
+        toUi.send({'type': 'loaded', 'context': model!.info.context, 'gpu': gpu, 'orsak': orsak});
       } catch (e) {
         toUi.send({'type': 'loadError', 'message': '$e'});
       }

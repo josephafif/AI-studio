@@ -1,0 +1,21 @@
+#version 450
+// o[r] = w * x[r] / sqrt(medel(x[r]^2) + eps), en arbetsgrupp per rad. Får skrivas på plats (o = x).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(push_constant) uniform P { uvec2 x, w, o; uint dim, rows; float eps; } p;
+shared float red[256];
+void main() {
+    const uint r = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (r >= p.rows) return;
+    F32 X = F32(p.x), W = F32(p.w), O = F32(p.o);
+    const uint b = r * p.dim;
+    float ss = 0;
+    for (uint k = t; k < p.dim; k += 256) { const float v = X.v[b + k]; ss += v * v; }
+    red[t] = ss;
+    barrier();
+    for (uint st = 128; st > 0; st >>= 1) { if (t < st) red[t] += red[t + st]; barrier(); }
+    const float inv = 1.0 / sqrt(red[0] / float(p.dim) + p.eps);
+    for (uint k = t; k < p.dim; k += 256) O.v[b + k] = W.v[k] * (X.v[b + k] * inv);
+}

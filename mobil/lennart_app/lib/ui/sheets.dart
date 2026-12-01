@@ -515,8 +515,17 @@ String kommandoFor(String verktyg) => switch (verktyg) {
 };
 
 /// Temperatur, längd, top-k – och utseende.
-Future<GenSettings?> editSettings(BuildContext context, GenSettings current, ModelInfo model) {
+Future<GenSettings?> editSettings(BuildContext context, GenSettings current, ModelInfo model, {LennartEngine? engine}) {
   var s = current;
+  final gpuFore = Prefs.gpu;
+  String gpuText() {
+    if (!Prefs.gpu) return 'Av. Allt räknas på processorn.';
+    if (Prefs.gpu != gpuFore) return 'Gäller från nästa svar (modellen läses in igen).';
+    if (engine?.gpu != null) return 'Används: ${engine!.gpu}';
+    if (engine?.gpuOrsak != null) return engine!.gpuOrsak!;
+    return 'Lennart 5.x körs på grafikkortet när det räknar rätt och är snabbare än processorn. Det provas när modellen läses in.';
+  }
+
   return _present<GenSettings>(
     context,
     scrollControlled: true,
@@ -567,6 +576,13 @@ Future<GenSettings?> editSettings(BuildContext context, GenSettings current, Mod
                     divisions: 20,
                     onChanged: (v) => setState(() => s = s.copyWith(topK: v.round())),
                   ),
+                ),
+                SwitchListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                  value: Prefs.gpu,
+                  onChanged: (v) => setState(() => Prefs.gpu = v),
+                  title: Text('Grafikkort (GPU)', style: TextStyle(color: ctx.c.text, fontWeight: FontWeight.w600)),
+                  subtitle: Text(gpuText(), style: TextStyle(color: ctx.c.muted, fontSize: 12.5)),
                 ),
                 const SizedBox(height: 4),
                 const AppearancePicker(),

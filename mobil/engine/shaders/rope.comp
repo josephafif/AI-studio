@@ -1,0 +1,32 @@
+#version 450
+// Per huvud: RMSNorm (vikt nw) och RoPE med tabeller (cos/sin per position och par). En arbetsgrupp per
+// (token, huvud). Källa src[i][huvud*hd], mål dst[(dpos0 + i) * dstride + huvud*hd] (q på plats, k till cachen).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(push_constant) uniform P {
+    uvec2 src, dst, nw, cs, sn;
+    uint heads, hd, sstride, dstride, p0, dpos0, rows;
+    float eps;
+} p;
+shared float red[64];
+void main() {
+    const uint g = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (g >= p.rows) return;
+    const uint i = g / p.heads, a = g % p.heads, h2 = p.hd / 2;
+    F32 S = F32(p.src), D = F32(p.dst), N = F32(p.nw), C = F32(p.cs), Sn = F32(p.sn);
+    const uint sb = i * p.sstride + a * p.hd, db = (p.dpos0 + i) * p.dstride + a * p.hd, pb = (p.p0 + i) * h2;
+    float ss = 0;
+    for (uint e = t; e < p.hd; e += 64) { const float v = S.v[sb + e]; ss += v * v; }
+    red[t] = ss;
+    barrier();
+    for (uint st = 32; st > 0; st >>= 1) { if (t < st) red[t] += red[t + st]; barrier(); }
+    const float inv = 1.0 / sqrt(red[0] / float(p.hd) + p.eps);
+    for (uint e = t; e < h2; e += 64) {
+        const float va = N.v[e] * (S.v[sb + e] * inv), vb = N.v[e + h2] * (S.v[sb + e + h2] * inv);
+        const float c = C.v[pb + e], s = Sn.v[pb + e];
+        D.v[db + e] = va * c - vb * s;
+        D.v[db + e + h2] = vb * c + va * s;
+    }
+}

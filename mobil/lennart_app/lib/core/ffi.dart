@@ -50,6 +50,9 @@ class NativeModel implements Motor {
   static final _logprob = lib.lookupFunction<_LogprobC, _LogprobD>('lm_logprob');
   static final _logits = lib.lookupFunction<_LogitsC, _LogitsC>('lm_logits');
   static final _evalAll = lib.lookupFunction<_EvalAllC, _EvalAllD>('lm_eval_all');
+  static final _gpuStart = lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32), int Function(Pointer<Void>, Pointer<Utf8>, int)>(
+    'lm_gpu_start',
+  );
 
   final Pointer<Void> _h;
   late final EngineInfo info;
@@ -84,6 +87,20 @@ class NativeModel implements Motor {
     } finally {
       calloc.free(p);
       calloc.free(err);
+    }
+  }
+
+  /// Flyttar modellen till grafikkortet (Vulkan) om det finns ett som räknar rätt och är snabbare än
+  /// processorn – motorn kontrollerar båda delarna själv. Svarar (på grafikkortet?, namn och fart, eller varför inte).
+  (bool, String) startGpu() {
+    final info = calloc<Uint8>(512).cast<Utf8>();
+    try {
+      final ok = _gpuStart(_h, info, 512) == 1;
+      return (ok, info.toDartString());
+    } catch (e) {
+      return (false, 'Motorn saknar stöd för grafikkort ($e)');
+    } finally {
+      calloc.free(info);
     }
   }
 

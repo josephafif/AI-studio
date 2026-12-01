@@ -1,0 +1,41 @@
+#version 450
+// Små steg per element. op 0: x += h. op 1: a = silu(a) * b. op 2: inbäddning (int8 med skala per gs) för token
+// tok[i]. op 3: faltningens indata Cc[(p0+i)][k] = B*X ur bcx. op 4: faltning o[i][k] = C * sum_t w[k][t]*Cc[pos-L+1+t][k].
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(push_constant) uniform P { uvec2 a, b, c, e; uint op, count, d, p0, L, gs, wgx; } p;
+void main() {
+    const uint id = (gl_WorkGroupID.y * p.wgx + gl_WorkGroupID.x) * 256 + gl_LocalInvocationID.x;
+    if (id >= p.count) return;
+    F32 A = F32(p.a), B = F32(p.b);
+    if (p.op == 0) {
+        A.v[id] += B.v[id];
+    } else if (p.op == 1) {
+        const float x = A.v[id];
+        A.v[id] = x / (1.0 + exp(-x)) * B.v[id];
+    } else if (p.op == 2) {
+        // a = x [n][d], c = W (uint), e = skalor, b = tokens (int)
+        const uint i = id / p.d, k = id % p.d;
+        const uint tok = U32(p.b).v[i];
+        const uint idx = tok * p.d + k;
+        const int u = int(U32(p.c).v[idx >> 2]);
+        A.v[id] = float(bitfieldExtract(u, int((idx & 3u) * 8u), 8)) * F32(p.e).v[tok * (p.d / p.gs) + k / p.gs];
+    } else if (p.op == 3) {
+        // a = Cc (cachen), b = bcx [n][3d]
+        const uint i = id / p.d, k = id % p.d;
+        A.v[(p.p0 + i) * p.d + k] = B.v[i * 3 * p.d + k] * B.v[i * 3 * p.d + 2 * p.d + k];
+    } else if (p.op == 4) {
+        // a = o [n][d], b = bcx, c = Cc, e = kärnan [d][L]
+        const uint i = id / p.d, k = id % p.d, pos = p.p0 + i;
+        F32 Cc = F32(p.c), Wk = F32(p.e);
+        float s = 0;
+        for (uint t = 0; t < p.L; t++) {
+            const int pp = int(pos) - int(p.L - 1) + int(t);
+            if (pp >= 0) s += Wk.v[k * p.L + t] * Cc.v[uint(pp) * p.d + k];
+        }
+        A.v[id] = B.v[i * 3 * p.d + p.d + k] * s;
+    }
+}

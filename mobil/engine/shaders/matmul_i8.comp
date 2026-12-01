@@ -1,0 +1,41 @@
+#version 450
+// out[i][r] = W[r] · x[i] för upp till 8 tokens. W är int8 (16 per uvec4) med en flyttalsskala per gs vikter.
+// En arbetsgrupp per rad: trådarna läser raden i följd, 16 byte åt gången (det är minnet som begränsar),
+// och summorna adderas i delat minne. Kräver cols och gs delbara med 16.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer O32 { float v[]; };
+layout(push_constant) uniform P {
+    uvec2 w, s, x, o;
+    uint rows, cols, n, gs, ostride, wgx;
+} p;
+shared float red[8][64];
+vec4 bytes(uint u) { const int i = int(u); return vec4(bitfieldExtract(i, 0, 8), bitfieldExtract(i, 8, 8), bitfieldExtract(i, 16, 8), bitfieldExtract(i, 24, 8)); }
+void main() {
+    const uint r = gl_WorkGroupID.y * p.wgx + gl_WorkGroupID.x;
+    if (r >= p.rows) return;
+    const uint t = gl_LocalInvocationID.x, c16 = p.cols / 16, c4 = p.cols / 4, per = p.gs / 16;
+    U4 W = U4(p.w); F32 S = F32(p.s); V4 X = V4(p.x);
+    float acc[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
+    const uint wb = r * c16, sb = r * (p.cols / p.gs);
+    for (uint k = t; k < c16; k += 64) {
+        const uvec4 u = W.v[wb + k];
+        const float sc = S.v[sb + k / per];
+        const vec4 w0 = bytes(u.x) * sc, w1 = bytes(u.y) * sc, w2 = bytes(u.z) * sc, w3 = bytes(u.w) * sc;
+        for (uint i = 0; i < p.n; i++) {
+            const uint xb = i * c4 + k * 4;
+            acc[i] += dot(w0, X.v[xb]) + dot(w1, X.v[xb + 1]) + dot(w2, X.v[xb + 2]) + dot(w3, X.v[xb + 3]);
+        }
+    }
+    for (uint i = 0; i < p.n; i++) red[i][t] = acc[i];
+    barrier();
+    for (uint st = 32; st > 0; st >>= 1) {
+        if (t < st) for (uint i = 0; i < p.n; i++) red[i][t] += red[i][t + st];
+        barrier();
+    }
+    if (t < p.n) O32(p.o).v[t * p.ostride + r] = red[t][0];
+}

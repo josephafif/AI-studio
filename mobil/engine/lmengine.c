@@ -95,7 +95,13 @@ typedef struct LM {
     float *kcache, *vcache; /* [layers][ctx][d] */
     int pos;
     float *x, *h, *qkv, *att, *ff, *logits, *scores; /* arbetsminne för upp till ctx tokens */
+    void *gpu;                /* grafikkortet (lmvulkan.c), NULL = processorn */
 } LM;
+
+#ifdef LM_VULKAN
+static int gpu_eval_lfm(LM *m, const int32_t *toks, int n, float *all);
+#endif
+EXPORT void lm_gpu_stop(LM *m);
 
 /* ---------------------------------------------------------------- inläsning */
 static size_t take(size_t *off, size_t bytes) {
@@ -165,6 +171,9 @@ static void unmap_file(void *p, size_t size) {
 
 EXPORT void lm_free(LM *m) {
     if (!m) return;
+#ifdef LM_VULKAN
+    lm_gpu_stop(m);
+#endif
     if (m->map) {
         if (m->owned) free(m->map);
         else unmap_file(m->map, m->map_size);
@@ -605,6 +614,9 @@ static float silu(float x) { return x / (1.0f + expf(-x)); }
 
 /* Matar in n tokens i bitar om LFM_CHUNK. Med all != NULL skrivs logits för varje position dit. */
 static int eval_lfm(LM *m, const int32_t *toks, int n, float *all) {
+#ifdef LM_VULKAN
+    if (m->gpu) return gpu_eval_lfm(m, toks, n, all);
+#endif
     const int d = m->d, H = m->heads, KV = m->kv_heads, hd = d / H, kvd = KV * hd, T = m->ctx;
     const int L = m->conv_L, F = m->ffdim, V = m->vocab, grp = H / KV, h2 = hd / 2;
     const float inv_sqrt = 1.0f / sqrtf((float)hd);
@@ -873,3 +885,15 @@ EXPORT int lm_sample(LM *m, float temperature, int top_k, const int32_t *banned,
     }
     return best;
 }
+
+#ifdef LM_VULKAN
+#include "lmvulkan.c"
+#else
+/* Byggd utan Vulkan (t.ex. webben): allt räknas på processorn. */
+EXPORT int lm_gpu_start(LM *m, char *info, int infolen) {
+    (void)m;
+    snprintf(info, infolen, "Motorn är byggd utan stöd för grafikkort");
+    return 0;
+}
+EXPORT void lm_gpu_stop(LM *m) { (void)m; }
+#endif

@@ -384,7 +384,9 @@ class _ChatScreenState extends State<ChatScreen> {
             if (reply.drafts.isNotEmpty) reply.thoughtSeconds = e.seconds;
             if (reply.tanke != null) reply.tanke = reply.tanke!.trim();
             reply.uncertain = e.uncertain;
-            reply.meta = '${_model.name} · ${effort.label.toLowerCase()} · ${e.tokens} tok · ${e.tokensPerSecond.toStringAsFixed(1)} tok/s';
+            reply.meta =
+                '${_model.name} · ${effort.label.toLowerCase()} · ${e.tokens} tok · ${e.tokensPerSecond.toStringAsFixed(1)} tok/s'
+                '${_engine.gpu != null ? ' · grafikkort' : ''}';
             _busy = false;
           });
           widget.store.save(_chat);
@@ -452,7 +454,10 @@ class _ChatScreenState extends State<ChatScreen> {
         await _importModel();
       case PlusAction.settings:
         if (!mounted) return;
-        final s = await editSettings(context, _settings, _model);
+        final gpuFore = Prefs.gpu;
+        final s = await editSettings(context, _settings, _model, engine: _engine);
+        // Grafikkortet slogs av eller på: modellen läses in på nytt inför nästa svar.
+        if (Prefs.gpu != gpuFore) _engine.loadedId = null;
         if (s != null) setState(() => _settings = s);
       case PlusAction.agent:
         if (!mounted) return;

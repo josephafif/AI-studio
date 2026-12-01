@@ -31,6 +31,13 @@ class Prefs {
     _save();
   }
 
+  /// Grafikkortet (Vulkan) för de stora modellerna, när det finns ett som är snabbare än processorn.
+  static bool get gpu => _data['gpu'] != false; // på som standard
+  static set gpu(bool v) {
+    _data['gpu'] = v;
+    _save();
+  }
+
   /// Agentläge: Lennart får använda verktyg (förhandsvisning – kräver en modell tränad på verktyg).
   static bool get agent => _data['agent'] != false; // på som standard
   static set agent(bool v) {

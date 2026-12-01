@@ -8,4 +8,6 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
   target_compile_options(lmengine PRIVATE -march=armv8.2-a+fp16+dotprod)
 endif()
 target_link_options(lmengine PRIVATE -fopenmp -static-openmp)
-target_link_libraries(lmengine m)
+# Grafikkortet (Vulkan, lmvulkan.c): libvulkan.so laddas när appen körs, så inget länkas mot den.
+target_compile_definitions(lmengine PRIVATE LM_VULKAN)
+target_link_libraries(lmengine m dl)

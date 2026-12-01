@@ -1,0 +1,62 @@
+#version 450
+// Attention för en (token, huvud) per arbetsgrupp: poäng mot cachen (glidande fönster för glidlager),
+// softmax och viktad summa av V. LFM3: grind per huvud, sigmoid(gate[a] · h[i]).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(push_constant) uniform P {
+    uvec2 q, k, v, o, gate, h, sc;
+    uint H, KV, hd, d, kvd, p0, window, T, n, hasGate;
+    float scale;
+} p;
+shared float qs[256];
+shared float red[128];
+void main() {
+    const uint g = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (g >= p.n * p.H) return;
+    const uint i = g / p.H, a = g % p.H, kvh = a / (p.H / p.KV);
+    F32 Q = F32(p.q), K = F32(p.k), V = F32(p.v), O = F32(p.o), Sc = F32(p.sc);
+    for (uint e = t; e < p.hd; e += 128) qs[e] = Q.v[i * p.d + a * p.hd + e];
+    float gv = 1.0;
+    if (p.hasGate != 0) {
+        F32 G = F32(p.gate), Hh = F32(p.h);
+        float s = 0;
+        for (uint k = t; k < p.d; k += 128) s += G.v[a * p.d + k] * Hh.v[i * p.d + k];
+        red[t] = s;
+        barrier();
+        for (uint st = 64; st > 0; st >>= 1) { if (t < st) red[t] += red[t + st]; barrier(); }
+        gv = 1.0 / (1.0 + exp(-red[0]));
+        barrier();
+    }
+    barrier();
+    const uint last = p.p0 + i;
+    const uint first = (p.window > 0 && last + 1 > p.window) ? last + 1 - p.window : 0;
+    const uint sb = g * p.T;
+    float mx = -1e30;
+    for (uint j = first + t; j <= last; j += 128) {
+        const uint kb = j * p.kvd + kvh * p.hd;
+        float s = 0;
+        for (uint e = 0; e < p.hd; e++) s += qs[e] * K.v[kb + e];
+        s *= p.scale;
+        Sc.v[sb + j] = s;
+        mx = max(mx, s);
+    }
+    red[t] = mx;
+    barrier();
+    for (uint st = 64; st > 0; st >>= 1) { if (t < st) red[t] = max(red[t], red[t + st]); barrier(); }
+    mx = red[0];
+    barrier();
+    float sum = 0;
+    for (uint j = first + t; j <= last; j += 128) { const float e = exp(Sc.v[sb + j] - mx); Sc.v[sb + j] = e; sum += e; }
+    red[t] = sum;
+    memoryBarrierBuffer();
+    barrier();
+    for (uint st = 64; st > 0; st >>= 1) { if (t < st) red[t] += red[t + st]; barrier(); }
+    const float f = gv / red[0];
+    for (uint e = t; e < p.hd; e += 128) {
+        float o = 0;
+        for (uint j = first; j <= last; j++) o += Sc.v[sb + j] * V.v[j * p.kvd + kvh * p.hd + e];
+        O.v[i * p.d + a * p.hd + e] = o * f;
+    }
+}
